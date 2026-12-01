@@ -226,4 +226,92 @@ class Tests(unittest.TestCase):
     def test_cache_chain_keeps_original_provenance(self):
         self.seed();self.submit(2);self.assertEqual(self.submit(3)['reused_from'],f'{1:032x}')
 
+    def test_dynamics_required_by_default_and_fast_engine_probing(self):
+        import sys
+        import retarget_cache as rc
+        from retarget_quality import retarget_requires_dynamics, retarget_export_verified
+
+        # Default policy (env unset) must require dynamics and reject kinematics-only proof.
+        env_without_flag = {k: v for k, v in os.environ.items() if k != 'KINORA_RETARGET_REQUIRE_DYNAMICS'}
+        with patch.dict(os.environ, env_without_flag, clear=True):
+            self.assertTrue(retarget_requires_dynamics())
+            self.assertFalse(retarget_export_verified(
+                {'version': 'robot-quality-v3', 'dynamics_required': False, 'export_allowed': True}
+            ))
+
+        self.assertIn('fast_retarget_engine.py', rc.ADAPTERS)
+        self.assertEqual(rc.engine_for(self.root, 'ma_' + 'a' * 32, ROBOT), 'gadget_retarget_engine.py')
+        self.assertEqual(rc.engine_for(self.root, 'm00000001', 'robot_' + '1' * 32), 'custom_robot_engine.py')
+        with patch('retarget_cache.has_fast_engine', return_value=True):
+            self.assertEqual(rc.engine_for(self.root, 'm00000001', ROBOT, {'parameters': {}}), 'fast_retarget_engine.py')
+            self.assertEqual(rc.engine_for(self.root, 'm00000001', ROBOT, {'parameters': {'smooth_weight': 1.5}}), 'retarget_engine.py')
+            self.assertEqual(rc.engine_for(self.root, 'm00000001', ROBOT, {'preset': {'id': 'p1', 'version': 1}, 'parameters': {}}), 'retarget_engine.py')
+            self.assertEqual(rc.engine_for(self.root, 'm00000001', ROBOT, {'parent_job_id': 'a' * 32, 'parameters': {}}), 'retarget_engine.py')
+
+        # External interpreter probing (simulating .retarget-venv/bin/python) must probe the
+        # target interpreter's environment, not server sys.executable, and change digest on wheel edits.
+        fake_venv = self.root / 'fake-venv'
+        fake_bin = fake_venv / 'bin'
+        fake_sp = fake_venv / 'lib' / f'python{sys.version_info.major}.{sys.version_info.minor}' / 'site-packages'
+        fake_pkg = fake_sp / 'kinora_retarget_accel'
+        fake_bin.mkdir(parents=True)
+        fake_pkg.mkdir(parents=True)
+        (fake_pkg / '__init__.py').write_text('__version__ = "2.0.0"\n')
+        (fake_pkg / 'weights.bin').write_bytes(b'v1-weights')
+        wrapper = fake_bin / 'python'
+        wrapper.write_text(f'#!/bin/sh\nPYTHONPATH="{fake_sp}" exec "{sys.executable}" "$@"\n')
+        wrapper.chmod(0o755)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('KINORA_DISABLE_FAST_RETARGET', None)
+            sig1 = rc.accel_runtime_signature(interpreter=wrapper)
+            self.assertIsNotNone(sig1)
+            self.assertTrue(rc.has_fast_engine(interpreter=wrapper))
+            (fake_pkg / 'weights.bin').write_bytes(b'v2-weights-updated')
+            sig2 = rc.accel_runtime_signature(interpreter=wrapper)
+            self.assertIsNotNone(sig2)
+            self.assertNotEqual(sig1['sha256'], sig2['sha256'])
+
+        # Identity must change when accel_runtime changes (for both catalog and ma_* motions).
+        self.patcher.stop()
+        try:
+            detail = {'location': {'sha256': 'abc'}}
+            with patch('retarget_cache.model_signature', return_value={'sha256': '0'*64, 'mujoco': '3', 'numpy': '2'}):
+                with patch('retarget_cache.accel_runtime_signature', return_value={'version': '2.0.0', 'sha256': '1'*64, 'files': 2}):
+                    id1 = rc.identity(self.root, 'ma_' + 'a' * 32, ROBOT, {'parameters': {}}, detail)
+                with patch('retarget_cache.accel_runtime_signature', return_value={'version': '2.0.0', 'sha256': '2'*64, 'files': 2}):
+                    id2 = rc.identity(self.root, 'ma_' + 'a' * 32, ROBOT, {'parameters': {}}, detail)
+            self.assertEqual(id1['engine'], 'gadget_retarget_engine.py')
+            self.assertNotEqual(id1['key'], id2['key'])
+
+            # Cross-parameter reuse (reuse_prior_parameters=True) works even when old job used
+            # fast accel_runtime (default params) and new request has custom params/parent_job_id.
+            from robot_dynamics import VERSION as DYN_VERSION, policy_fingerprint
+            mid = 'ma_' + 'b' * 32
+            class AssetStore:
+                def detail(self, _mid): return detail
+            with patch('retarget_cache.model_signature', return_value={'sha256': '0'*64, 'mujoco': '3', 'numpy': '2'}), \
+                 patch('retarget_cache.accel_runtime_signature', return_value={'version': '2.0.0', 'sha256': '1'*64, 'files': 2}):
+                old_id = 'a' * 32
+                old_row = self.queue.submit(dict(id=old_id, motion_id=mid, robot=ROBOT, force_new=True), {'username': 'a', 'role': 'user'}, AssetStore())
+                old_folder = self.queue.folder / old_id
+                old_folder.mkdir(parents=True, exist_ok=True)
+                (old_folder / 'result.npz').write_bytes(b'fast-result')
+                (old_folder / 'preview.json').write_text(json.dumps({'metadata': {'execution': json.loads(old_row['execution'])}}))
+                (old_folder / 'quality.json').write_text(json.dumps(dict(
+                    version='robot-quality-v3', dynamics_required=True, export_allowed=True,
+                    dynamics=dict(version=DYN_VERSION, passed=True, policy_sha256=policy_fingerprint()),
+                )))
+                seal(old_folder, rc.identity(self.root, mid, ROBOT, old_row['execution'], detail))
+                self.queue.update(old_id, status='done', done=10, total=10)
+                reused = self.queue.submit(
+                    dict(id='b' * 32, motion_id=mid, robot=ROBOT, parameters={'smooth_weight': 4.0}, parent_job_id=old_id),
+                    {'username': 'a', 'role': 'user'},
+                    AssetStore(),
+                    reuse_prior_parameters=True,
+                )
+            self.assertEqual(reused['status'], 'done')
+            self.assertEqual(reused['reused_from'], old_id)
+        finally:
+            self.patcher.start()
+
 if __name__=='__main__':unittest.main()

@@ -126,10 +126,29 @@ def calibrate(root, version):
             later = list(candidates.values())[75:]
             drift = any(r['human'] and r['human']['status']!='accepted' and
                         reviewed_at(r['human'])>r['created'] for r in later)
-            ready = len(labelled) == 75 and upper <= .05 and not drift and len(rows)<5000
+            if not drift and len(rows) >= 5000:
+                seen_ids = {r['motion_id'] for r in rows}
+                recent = [dict(r) for r in db.execute(
+                    'SELECT * FROM scores WHERE version=? AND topic=? AND created>? ORDER BY created DESC LIMIT 5000',
+                    (version, topic, policy['created']))]
+                for r in recent:
+                    if (r['motion_id'] in seen_ids or r['text_id'] in excluded or
+                        not sampled(r['text_id']) or r['score'] is None or
+                        r['score'] < policy['threshold'] or json.loads(r['flags'])):
+                        continue
+                    h = human.execute('SELECT body FROM latest WHERE motion_id=?', (r['motion_id'],)).fetchone()
+                    review = json.loads(h[0]) if h else None
+                    if (review and review.get('motion_sha256') == r['source_sha256'] and
+                        review['status'] != 'accepted' and
+                        reviewed_at(review) > max(policy['created'], r['created'])):
+                        drift = True
+                        break
+            window_exhausted = len(rows) >= 5000 and len(validation) < 75
+            ready = len(labelled) == 75 and upper <= .05 and not drift and not window_exhausted
             evidence = dict(groups=len(labelled), selected=len(validation), errors=errors,drift_detected=drift,
                             error_upper_95=upper, max_error_upper=.05, minimum_groups=75,
-                            scope='first 5000 scored motions after frozen threshold; prospective prompt groups',window_exhausted=len(rows)>=5000,
+                            scope='first 5000 scored motions for prospective validation plus latest 5000 for drift monitoring',
+                            window_exhausted=window_exhausted,
                             feedback=[dict(motion_id=r['motion_id'], revision=r['human'].get('revision'),
                                            reviewer=r['human'].get('reviewer')) for r in labelled])
             with db:

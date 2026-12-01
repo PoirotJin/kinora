@@ -130,18 +130,22 @@ class Editor:
         with closing(self.db()) as d:r=d.execute('SELECT * FROM sessions WHERE id=?',(sid,)).fetchone()
         if not r or r['owner']!=user['username']:raise Forbidden('编辑不存在或不属于当前账户')
         return dict(r)
+    def _repair_source(self,user,row):
+        from robot_repair import repair_source
+        return repair_source(self.root/'review/retarget'/row['id'],row,user)
     def source(self,user,job):
-        from review_retarget import Retarget
+        from review_retarget import Retarget, require_retargetable_source
         from review_access import Forbidden,check
         ident(job);q=Retarget(self.root);row=q.get(job,user)
         if row['owner']!=user['username']:raise Forbidden('只能编辑自己的重定向结果')
         check(self.root,row['motion_id'])
+        if row.get('source_quarantined'):raise ValueError(row.get('export_reason') or '源动作已标记为隔离候选，无法编辑或导出此轨迹。')
+        require_retargetable_source(self.root,row['owner'],row['motion_id'])
         if row['status'] not in ('done','failed'):raise ValueError('请等待重定向完成')
         if row.get('result_corrupt'):raise ValueError(row['export_reason'])
         folder=q.folder/job;path=folder/'result.npz'
         if row['status']=='failed':
-            from robot_repair import repair_source
-            repair=repair_source(folder,row,user)
+            repair=self._repair_source(user,row)
             if repair is None:raise ValueError('此作业没有可精修的完整机器人轨迹')
             path=repair[0]
         if not path.is_file():raise ValueError('此作业没有可修整轨迹')
@@ -284,7 +288,7 @@ class Editor:
         accepted=next((v for v in rows if v['id']==s['accepted']),None)
         accepted_exportable=bool(accepted and accepted['status']=='ready' and accepted['trajectory_available']
                                  and export_verified(accepted['quality'] or {}))
-        return dict(id=sid,job_id=s['job'],repair_available=row['status']=='failed',head=s['head'],
+        return dict(id=sid,job_id=s['job'],repair_available=self._repair_source(user,row) is not None,head=s['head'],
                     accepted=s['accepted'],accepted_exportable=accepted_exportable,
                     can_undo=s['head']!='original',can_redo=bool(json.loads(s['redo'])),versions=rows)
     def preview(self,user,sid,version=None):
@@ -297,11 +301,11 @@ class Editor:
         import copy
         original=(version or s['head'])=='original'
         quality=copy.deepcopy(meta.get('quality') or {})
-        if original and row['status']=='failed':
-            from robot_repair import repair_source
-            repair=repair_source(self.root/'review/retarget'/row['id'],row,user)
-            if repair is None:raise ValueError('此作业没有可精修的完整机器人轨迹')
-            quality=repair[1]
+        if original:
+            repair=self._repair_source(user,row)
+            if row['status']=='failed' and repair is None:raise ValueError('此作业没有可精修的完整机器人轨迹')
+            if repair is not None and (row['status']=='failed' or (self.root/'review/retarget'/row['id']/'quality.json').is_file() or not quality):
+                quality=repair[1]
         quality.setdefault('events',[]);quality.setdefault('checks',{})
         current=__import__('robot_dynamics').export_verified(quality) if original else export_verified(quality)
         quality['export_allowed']=bool(current)
@@ -345,7 +349,7 @@ class Editor:
         request=ident(value['request_id'])
         parent=value['parent'] if value['parent']=='original' else ident(value['parent'])
         session,row,original=self.load(user,sid,'original')
-        if row['status']!='failed':raise ValueError('仅待修复作业可导入复检')
+        if self._repair_source(user,row) is None:raise ValueError('仅待修复作业可导入复检')
         trajectory=imported_trajectory(value['npz_base64'],session,original)
         body=dict(parent=parent,imported_sha256=hashlib.sha256(trajectory.tobytes()).hexdigest())
         return self.enqueue(user,sid,request,body,trajectory)
@@ -383,8 +387,9 @@ class Editor:
             if reserved:resource_quota.settle(self.root,ticket,{'retarget_seconds':0,'storage_bytes':0})
             raise
         try:
+            from retarget_cache import retarget_python
             with open(folder/(vid+'.log'),'w') as log:
-                proc=subprocess.Popen([sys.executable,str(Path(__file__)),'--worker',str(self.root),sid,vid],stdout=log,stderr=log,start_new_session=True,env=dict(os.environ,OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1'))
+                proc=subprocess.Popen([str(retarget_python()),str(Path(__file__)),'--worker',str(self.root),sid,vid],stdout=log,stderr=log,start_new_session=True,env=dict(os.environ,OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1'))
         except OSError:
             upload.unlink(missing_ok=True)
             resource_quota.settle(self.root,ticket,{'retarget_seconds':0,'storage_bytes':0})

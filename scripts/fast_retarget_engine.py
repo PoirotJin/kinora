@@ -90,6 +90,10 @@ def run(root, key, mid, frame_limit=None, robot='unitree_g1_23dof'):
         raise ValueError('原生 G1 轨迹需要匹配的 29 自由度 G1 自定义机器人配置')
 
     motion = record['motion']
+    if 'scene_spec_json' in motion:
+        if no_fallback:
+            raise ValueError('快速求解器不支持带场景接触约束的动作')
+        return _fallback_to_standard(root, key, mid, frame_limit, robot, 'scene_spec_present')
     fps = float(motion['fps'])
     if fps != 30:
         raise ValueError('当前重定向适配器要求 30 FPS，避免静默改变动作速度')
@@ -101,6 +105,10 @@ def run(root, key, mid, frame_limit=None, robot='unitree_g1_23dof'):
     t_frames = len(world)
     if not 2 <= t_frames <= MAX_FRAMES:
         raise ValueError(f'重定向支持 2–{MAX_FRAMES} 帧 SMPL-H 动作')
+    if t_frames < 3:
+        if no_fallback:
+            raise ValueError('快速求解器至少需要 3 帧动作')
+        return _fallback_to_standard(root, key, mid, frame_limit, robot, 'short_clip')
 
     height = float(np.ptp(template[:22, 1]) + 0.15)
     if not 1.2 < height < 2.2:
@@ -125,14 +133,19 @@ def run(root, key, mid, frame_limit=None, robot='unitree_g1_23dof'):
     device = os.environ.get('KINORA_ACCEL_DEVICE') or None
 
     t0 = time.perf_counter()
-    res = accel.retarget_human52(
-        kp,
-        tr,
-        spec['family'],
-        src_fps=fps,
-        device=device,
-        return_canonical=False,
-    )
+    try:
+        res = accel.retarget_human52(
+            kp,
+            tr,
+            spec['family'],
+            src_fps=fps,
+            device=device,
+            return_canonical=False,
+        )
+    except Exception as exc:
+        if no_fallback:
+            raise
+        return _fallback_to_standard(root, key, mid, frame_limit, robot, f'accel_error:{type(exc).__name__}')
     solve_s = time.perf_counter() - t0
 
     joint_names = [model.joint(i).name for i in range(1, model.njnt)]
@@ -244,7 +257,7 @@ def run(root, key, mid, frame_limit=None, robot='unitree_g1_23dof'):
         head_method=head_method,
         validation='Offline kinematic retargeting, not dynamics or hardware validation',
         height=height,
-        pose_method='accelerated kinematic constraint solver with anatomical leg scaling',
+        pose_method='accelerated humanoid kinematic solver',
         travel_scale=float(res.get('leg_scale', 1.0)),
         solve_seconds=round(float(solve_s), 4),
         execution=execution,

@@ -36,11 +36,17 @@ def write_json(path,value):
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
 
+def canonical_identity(kind, identity):
+    if kind=='source' and isinstance(identity,str) and re.fullmatch('mimp[a-f0-9]{32}',identity):
+        return identity[4:]
+    return identity
+
 def recovery_fields(record):
     """Derive old v0.7 import references without rewriting IDs or contacting server."""
-    record=dict(record);kind=record['kind'];identity=record['id']
+    record=dict(record);kind=record['kind'];identity=canonical_identity(kind,record['id'])
+    record['id']=identity
     if kind=='source':
-        import_id=identity if re.fullmatch('[a-f0-9]{32}',identity) else identity[4:] if re.fullmatch('mimp[a-f0-9]{32}',identity) else None
+        import_id=identity if re.fullmatch('[a-f0-9]{32}',identity) else None
         mid='mimp'+import_id if import_id else identity
         if record.get('server_motion_id',mid)!=mid:raise ValueError('Journal motion identity differs from its stable import ID')
         record['server_motion_id']=mid
@@ -105,21 +111,29 @@ class Journal:
         return self
     def context(self):
         return dict(identity=self.identity,identity_source='previously_verified_local_cache' if self.identity else 'unverified_credential_namespace',online_authorization_checked=False,verify_identity_required=self.identity is None)
+    @staticmethod
+    def _filename(kind,identity):
+        return hashlib.sha256((kind+'\0'+identity).encode()).hexdigest()+'.json'
     def path(self,kind,identity):
-        key=hashlib.sha256((kind+'\0'+identity).encode()).hexdigest()
-        return self.root/(key+'.json')
+        return self.root/self._filename(kind,canonical_identity(kind,identity))
     def read(self,kind,identity):
-        name=self.path(kind,identity).name;records=[]
+        canonical=canonical_identity(kind,identity)
+        names=[self._filename(kind,canonical)]
+        if kind=='source' and isinstance(canonical,str) and re.fullmatch('[a-f0-9]{32}',canonical):
+            names.append(self._filename(kind,'mimp'+canonical))
+        records=[]
         for root in self.roots():
-            record=read_json(root/name)
-            if record:
-                if record.get('kind')!=kind or record.get('id')!=identity:raise ValueError('Journal record identity mismatch')
-                records.append(record)
+            for name in names:
+                record=read_json(root/name)
+                if record:
+                    if record.get('kind')!=kind or canonical_identity(kind,record.get('id'))!=canonical:raise ValueError('Journal record identity mismatch')
+                    records.append(record)
         if not records:return None
         digests={r['arguments_sha256'] for r in records if r.get('arguments_sha256')}
         if len(digests)>1:raise ValueError('Conflicting original arguments in verified journals; records preserved, inspect the original request')
         merged={}
         for record in sorted(records,key=lambda r:r.get('updated_at',0)):merged.update(record)
+        merged['id']=canonical
         return recovery_fields(merged)
     def write(self,record):
         record=recovery_fields(record)
@@ -141,12 +155,14 @@ class Journal:
             yield
         finally:os.close(fd)
     def update(self,kind,identity,**values):
+        identity=canonical_identity(kind,identity)
         with self.lock(kind,identity):
             record=self.read(kind,identity) or dict(kind=kind,id=identity,quality_state='unknown')
             record.update(values,updated_at=time.time());self.write(record)
             return record
     def submit(self,kind,identity,args,send):
         self.ensure_account()
+        identity=canonical_identity(kind,identity)
         digest=hashlib.sha256(json.dumps(args,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
         with self.lock(kind,identity):
             record=self.read(kind,identity) or dict(kind=kind,id=identity,quality_state='unknown')
@@ -171,13 +187,20 @@ class Journal:
                     scanned+=1
                     if scanned>10000:raise ValueError('Journal listing limit reached; look up a specific kind and ID')
                     if re.fullmatch('[a-f0-9]{64}\\.json',item.name) and item.name>after and not item.is_symlink():entries.add(item.name)
-        names=sorted(entries)[:limit];records=[]
+        names=sorted(entries);records=[];seen=set();last_name=None;more=False
+        roots=self.roots()
         for name in names:
-            first=next(read_json(root/name) for root in self.roots() if (root/name).exists())
-            record=self.read(first['kind'],first['id'])
-            if self.path(first['kind'],first['id']).name!=name:raise ValueError('Journal filename identity mismatch')
-            records.append(record)
-        return dict(records=records,next_after=names[-1] if len(entries)>limit else None,context=self.context(),instructions=RECOVERY_INSTRUCTION)
+            first=next(read_json(root/name) for root in roots if (root/name).exists())
+            raw_name=self._filename(first['kind'],first['id'])
+            canonical_name=self.path(first['kind'],first['id']).name
+            if name not in (raw_name,canonical_name):raise ValueError('Journal filename identity mismatch')
+            if name!=canonical_name and any((root/canonical_name).exists() for root in roots):continue
+            key=(first['kind'],canonical_identity(first['kind'],first['id']))
+            if key in seen:continue
+            if len(records)==limit:more=True;break
+            seen.add(key);last_name=name
+            records.append(self.read(first['kind'],first['id']))
+        return dict(records=records,next_after=last_name if more else None,context=self.context(),instructions=RECOVERY_INSTRUCTION)
     def discover(self,kind,limit=20,after=''):
         identity=self.verify_account()
         result=self.client.request('recovery?'+urllib.parse.urlencode(dict(kind=kind,limit=limit,after=after)))

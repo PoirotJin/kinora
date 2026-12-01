@@ -49,6 +49,7 @@ jobs:
             echo "VERSION file ($VER) does not match requested version (${{ inputs.version }})" >&2
             exit 1
           fi
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/build_gadget.py
           mkdir -p /tmp/server-stage dist
           cp -R g2h scripts web gadget deploy deployment data third_party docs \
             requirements.txt assets.lock.json VERSION ROBOTS.md \
@@ -130,7 +131,7 @@ jobs:
 
           - **Prebuilt Desktop Client**: macOS Universal (Apple silicon & Intel, \`.dmg\`) and Ubuntu 22.04+ x86_64 (\`.deb\`). Client binaries are built from private source; this repository hosts prebuilt desktop packages only.
           - **Sanitized Self-Hosted Server (\`kinora-server-${VERSION}.zip\`)**: Open-source server and web review interface with built-in **Unitree G1 (23 DoF)** retargeting, custom URDF/MJCF robot import, Kimodo generation, editing, splicing, scene playback, per-user retarget concurrency aligned to server slot capacity, and Gadget \`0.9.1\`.
-          - **Optional Accelerated G1 Retargeting Wheels (\`kinora_retarget_accel-2.0.0-*.whl\`)**: Prebuilt native runtimes for Ubuntu x86_64 (Python 3.10) and macOS arm64 (Python 3.13) with automatic fallback to the standard offline kinematic solver.
+          - **Optional Accelerated G1 Retargeting Wheel (\`kinora_retarget_accel-2.0.1-*.whl\`)**: Prebuilt native runtime for macOS arm64 (Python 3.13) with automatic fallback to the built-in standard offline kinematic solver on Linux/Ubuntu and for custom parameters.
 
           Installers are unsigned (macOS is ad-hoc signed, not Apple notarized; right-click -> Open on first launch). Verify downloads against \`SHA256SUMS.txt\`.
           EOF

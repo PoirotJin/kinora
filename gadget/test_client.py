@@ -17,6 +17,7 @@ class Fake:
         if binary:return b'numeric npz fixture'
         if endpoint.startswith('generate?'):return {'items':[dict(motion_id='m00000001',text='A person walks slowly forward with relaxed arms and separate foot tracks throughout the motion.')],'next_after':None}
         if endpoint.startswith('motion?'):return dict(motion_id='m00000001',text='A person walks slowly forward with relaxed arms and separate foot tracks throughout the motion.')
+        if endpoint=='import' and isinstance(value,dict) and isinstance(value.get('id'),str):return {'motion_id':'mimp'+value['id'],'sha256':'0'*64}
         return {'ok':True}
     def wait(self,*args):return {'job':{'status':'completed'}}
 class ClientTests(JournalIsolatedTestCase):
@@ -244,5 +245,68 @@ class RecoveryV04Tests(JournalIsolatedTestCase):
         args=dict(id='b'*32,motion_id='m00000001',robot='unitree_g1_23dof',preset_id='c'*32,preset_version=2,parent_job_id='d'*32)
         mcp.invoke('retarget_motion',args,c);self.assertEqual(c.calls[-1][1],args)
         with self.assertRaises(ValueError):mcp.invoke('retarget_motion',dict(args,preset_version=True),c)
+
+class Phase2RegressionTests(JournalIsolatedTestCase):
+    def test_client_url_allows_loopback_http_and_rejects_remote_http_or_password(self):
+        for good in ('https://kinora.example.com:8765', 'http://127.0.0.1:8765', 'http://localhost:8765', 'http://[::1]:8765'):
+            with self.subTest(url=good), patch.dict(os.environ, {'MOTIONFARM_URL': good, 'MOTIONFARM_API_KEY': 'test_mfg_key'}):
+                self.assertEqual(cli.Client().url, good)
+        for bad in ('http://kinora.example.com:8765', 'http://127.0.0.1.evil.example:8765', 'https://user@kinora.example.com', 'https://:secret@kinora.example.com', 'file:///tmp/x'):
+            with self.subTest(url=bad), patch.dict(os.environ, {'MOTIONFARM_URL': bad, 'MOTIONFARM_API_KEY': 'test_mfg_key'}):
+                with self.assertRaises(ValueError):
+                    cli.Client()
+
+    def test_client_retries_http_exception_on_transient_disconnect(self):
+        import http.client
+        with patch.dict(os.environ, {'MOTIONFARM_URL': 'https://kinora.example.com', 'MOTIONFARM_API_KEY': 'test_mfg_key'}):
+            client = cli.Client()
+        calls = {'n': 0}
+        class OkResponse:
+            status = 200
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return b'{"ok":true}'
+        def flaky(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise http.client.RemoteDisconnected('peer dropped connection')
+            if calls['n'] == 2:
+                raise http.client.IncompleteRead(b'{"ok":')
+            return OkResponse()
+        with patch.object(client.opener, 'open', side_effect=flaky), patch('time.sleep'):
+            self.assertEqual(client.request('info'), {'ok': True})
+        self.assertEqual(calls['n'], 3)
+
+    def test_mcp_validate_rejects_non_list_for_array_fields(self):
+        c = Fake()
+        for bad in ('not-an-array', 123, {'k': 'v'}, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    mcp.invoke('create_motion_task', {'request_id': 'stable-arr-1', 'goal': 'walk', 'requirements': bad}, c)
+                with self.assertRaises(ValueError):
+                    mcp.invoke('feedback_motion_task', {'task_id': 'task_1', 'message': 'keep feet apart', 'requirements': bad}, c)
+        mcp.invoke('create_motion_task', {'request_id': 'stable-arr-1', 'goal': 'walk', 'requirements': ['keep feet apart']}, c)
+        self.assertEqual(c.calls[-1][0], 'harness_create')
+
+    def test_upload_accepts_up_to_12_mib_and_rejects_over_12_mib(self):
+        c = Fake()
+        with tempfile.TemporaryDirectory() as tmp:
+            five_mib = Path(tmp) / 'five.npz'
+            five_mib.write_bytes(b'\0' * (5 * 1024 * 1024))
+            mcp.invoke('import_motion', {'id': 'a' * 32, 'file': str(five_mib), 'text': 'five mib'}, c)
+            self.assertEqual(c.calls[-1][0], 'import')
+            with patch.object(cli, 'Client', return_value=c), patch('sys.argv', ['motionfarm.py', 'upload', str(five_mib), '--id', 'b' * 32, '--text', 'five mib']), patch('sys.stdout', new=io.StringIO()):
+                cli.main()
+            self.assertEqual(c.calls[-1][0], 'import')
+            oversized = Path(tmp) / 'huge.npz'
+            with oversized.open('wb') as f:
+                f.seek(12 * 1024 * 1024)
+                f.write(b'\0')
+            with self.assertRaisesRegex(ValueError, '12 MiB'):
+                mcp.invoke('import_motion', {'id': 'c' * 32, 'file': str(oversized), 'text': 'too large'}, c)
+            with patch.object(cli, 'Client', return_value=c), patch('sys.argv', ['motionfarm.py', 'upload', str(oversized), '--id', 'd' * 32, '--text', 'too large']):
+                with self.assertRaisesRegex(ValueError, '12 MiB'):
+                    cli.main()
 
 if __name__=='__main__':unittest.main()

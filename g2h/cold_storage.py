@@ -129,7 +129,7 @@ def package(root,topic,number,destination=None,min_age_days=7):
             target.parent.mkdir(parents=True,exist_ok=True)
             temporary=target.with_suffix(target.suffix+'.partial')
             if temporary.exists():raise RuntimeError('发现未完成的归档临时文件，请检查后清理')
-            with closing(sqlite3.connect((root/'prompts.sqlite3').as_uri()+'?mode=ro',uri=True)) as catalog, closing(sqlite3.connect((root/'review/reviews.sqlite3').as_uri()+'?mode=ro',uri=True)) as reviews:
+            with closing(sqlite3.connect((root/'prompts.sqlite3').resolve().as_uri()+'?mode=ro',uri=True)) as catalog, closing(sqlite3.connect((root/'review/reviews.sqlite3').resolve().as_uri()+'?mode=ro',uri=True)) as reviews:
                 from g2h.farm_index import short_id
                 entries=[]
                 for key,offset,size,digest in records:

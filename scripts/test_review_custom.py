@@ -289,5 +289,41 @@ class CustomTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.c.submit(dict(value,parent_request_id='parent_02'),'jfc')
         with self.assertRaises(ValueError):self.c.submit(dict(value,prompt_mode='translate'),'jfc')
 
+    def test_python_cmd_falls_back_to_sys_executable_when_wrapper_missing(self):
+        import sys
+        import review_custom
+        with tempfile.TemporaryDirectory() as missing:
+            with patch.object(review_custom, 'PROJECT', Path(missing)):
+                cmd = review_custom._python_cmd(Path('/tmp/collector.py'), '--root', '/tmp/r')
+                self.assertEqual(cmd, [sys.executable, '/tmp/collector.py', '--root', '/tmp/r'])
+            wrapper = Path(missing) / 'commands/python_on_jfc.sh'
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text('#!/bin/sh\n')
+            with patch.object(review_custom, 'PROJECT', Path(missing)):
+                cmd = review_custom._python_cmd(Path('/tmp/collector.py'), '--root', '/tmp/r')
+                self.assertEqual(cmd, ['bash', str(wrapper), '/tmp/collector.py', '--root', '/tmp/r'])
+
+    def test_segmented_requests_with_same_summary_text_do_not_collide_in_prompts(self):
+        from g2h.generation_backend import KIMODO_MODEL
+        seg_a = [{'text': 'A person walks forward slowly.', 'frames': 240},
+                 {'text': 'A person stops and waves.', 'frames': 240}]
+        seg_b = [{'text': 'A person jogs forward briskly.', 'frames': 240},
+                 {'text': 'A person bows politely.', 'frames': 240}]
+        with patch.dict('os.environ', {'MOTIONFARM_GENERATOR_MODEL': KIMODO_MODEL}), \
+             patch('g2h.generation_backend.kimodo_readiness', return_value={'available': True}):
+            self.c.submit(dict(request_id='seg_same_text_1', description='第一段组合动作', n=1, duration=16), 'jfc')
+            self.c.submit(dict(request_id='seg_same_text_2', description='第二段组合动作', n=1, duration=16), 'jfc')
+        plans = iter([({'model': 'qwen3.8-flash', 'id': 'r1'}, TEXT, seg_a),
+                      ({'model': 'qwen3.8-flash', 'id': 'r2'}, TEXT, seg_b)])
+        with patch.object(self.c, 'plan', side_effect=lambda *a: next(plans)), \
+             patch.object(semantic_index, 'embed', return_value=[np.ones(512)]):
+            self.c.prepare()
+            self.c.prepare()
+        self.assertEqual(self.row('seg_same_text_1')['status'], 'ready')
+        self.assertEqual(self.row('seg_same_text_2')['status'], 'ready')
+        with sqlite3.connect(self.root / 'prompts.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM prompts').fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT count(*) FROM embeddings').fetchone()[0], 2)
+
 
 if __name__=='__main__':unittest.main()

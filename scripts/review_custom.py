@@ -17,6 +17,13 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 TOPIC = {'id':'custom', 'name':'定制动作', 'manual_only':True}
 
+
+def _python_cmd(script, *args):
+    wrapper = PROJECT / 'commands/python_on_jfc.sh'
+    if wrapper.is_file():
+        return ['bash', str(wrapper), str(script), *args]
+    return [sys.executable, str(script), *args]
+
 def gpu_available():
     try:
         result=subprocess.run(['nvidia-smi','--id=0','--query-gpu=memory.free,memory.total','--format=csv,noheader,nounits'],
@@ -431,7 +438,12 @@ class Custom:
                 'source':{'model':response.get('model','qwen3.8-flash'),'request_id':response.get('id'),
                     'custom_request_id':key,'original_description':json.loads(row['rewrite_meta']).get('original_description') or row['description'],'rewrite_model':row['rewrite_model'],'rewrite_meta':json.loads(row['rewrite_meta']),'policy':policy,'motion_verified':False}}
             item.update(options)
-            catalog_key = normalized + '\x1fscene:' + item['id'] if 'scene' in options else normalized
+            if 'scene' in options:
+                catalog_key = normalized + '\x1fscene:' + item['id']
+            elif 'segments' in options:
+                catalog_key = normalized + '\x1fsegments:' + item['id']
+            else:
+                catalog_key = normalized
             with closing(farm.catalog(self.root)) as db:
                 config=db.execute('SELECT model,dimensions FROM embedding_config WHERE singleton=1').fetchone()
                 model,dimensions=config or (semantic_index.MODEL,semantic_index.DIMENSIONS)
@@ -580,9 +592,9 @@ class Custom:
                     # during this quantum takes effect after its durable commit.
                     self.owner_role(row['owner'])
                     started=time.monotonic()
-                    child=subprocess.Popen(['bash',str(PROJECT/'python3'),str(PROJECT/'scripts/motion_collector.py'),
+                    child=subprocess.Popen(_python_cmd(PROJECT/'scripts/motion_collector.py',
                         '--root',str(folder),'run','--batch-size',str(count),'--max-batches','1','--stage-timeout','1800','--max-bytes','256000000',
-                        '--seed-min',str(seeds[0]),'--seed-max',str(seeds[-1])],stdout=log,stderr=log,pass_fds=(gpu_fd,),
+                        '--seed-min',str(seeds[0]),'--seed-max',str(seeds[-1])),stdout=log,stderr=log,pass_fds=(gpu_fd,),
                         env=dict(os.environ,MOTIONFARM_GPU_FD=str(gpu_fd),
                                  MOTIONFARM_TELEMETRY_SOURCE='custom',MOTIONFARM_TELEMETRY_JOB=key))
                     while child.poll() is None:

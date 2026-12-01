@@ -18,10 +18,34 @@ def setup(db):
     ''')
 
 def pending(root,topic):
-    path=root/'topics'/topic/'index.sqlite3'
+    path=(Path(root)/'topics'/topic/'index.sqlite3').resolve()
     if not path.exists():return 0
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
         return db.execute("SELECT count(*) FROM tasks WHERE state='pending'").fetchone()[0]
+
+
+def _has_terminal_failure(db):
+    columns = {row[1] for row in db.execute('PRAGMA table_info(tasks)')}
+    if not {'id', 'spec', 'error'} <= columns:
+        return bool(db.execute("SELECT 1 FROM tasks WHERE state='failed' LIMIT 1").fetchone())
+    failed = db.execute("SELECT id, error FROM tasks WHERE state='failed'").fetchall()
+    if not failed:
+        return False
+    semantic_ids = set()
+    for task_id, error in failed:
+        if not error or not error.startswith('方向语义不符：'):
+            return True
+        semantic_ids.add(task_id)
+    retried = {
+        row[0]
+        for row in db.execute(
+            "SELECT DISTINCT json_extract(spec, '$.semantic_parent_task') "
+            "FROM tasks WHERE spec LIKE '%semantic_parent_task%' "
+            "AND json_extract(spec, '$.semantic_parent_task') IS NOT NULL "
+            "AND id != json_extract(spec, '$.semantic_parent_task')"
+        )
+    }
+    return bool(semantic_ids - retried)
 
 
 def ready_capacity(p,job,reader):
@@ -174,7 +198,7 @@ def _execute(p,job_id):
                             '--stage-timeout','1800','--max-bytes','256000000','--max-batches','2']
                         if not p.command(job_id,args,lock.fileno(),folder):break
                         with closing(sqlite3.connect(folder/'index.sqlite3')) as db:
-                            if db.execute("SELECT 1 FROM tasks WHERE state='failed' LIMIT 1").fetchone():raise RuntimeError(topic+' 有失败任务，需要检查')
+                            if _has_terminal_failure(db):raise RuntimeError(topic+' 有失败任务，需要检查')
                     if not p.cancelled(job_id):
                         try:
                             from review_custom import Custom

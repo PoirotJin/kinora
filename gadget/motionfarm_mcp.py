@@ -27,7 +27,7 @@ TOOLS=[
  tool('get_motion','Read metadata for a public or owned motion; never starts generation.',dict(motion_id=prop()),['motion_id']),
  tool('generate_motion','First read get_prompt_guidance, rewrite locally, call check_motion_prompt and review the semantic checklist. Submit generation only, with a stable request_id for retries. Rewrite locally using your current agent/model before submission: 12–70 English words beginning "A person ", preserving intent and motion safety policy. Only exact_english is supported; server rewriting fee is zero, embedding is billed separately. Local subscription costs are external/unknown. original_description and rewrite_agent are optional self-reported provenance. Does NOT retarget. Poll get_job.',
       dict(seed=prop('integer',minimum=0,maximum=4294967295),parent_request_id=prop(),request_id=prop(minLength=8,maxLength=80),text=prop(minLength=2,maxLength=2000),n=prop('integer',minimum=1,maximum=10000),duration=prop('integer',minimum=1,maximum=120),prompt_mode=prop(enum=['exact_english'],default='exact_english'),original_description=prop(minLength=1,maxLength=2000),rewrite_agent=prop('object',properties=dict(name=prop(minLength=1,maxLength=120),model=prop(minLength=1,maxLength=120)),required=[],additionalProperties=False,minProperties=1)),['request_id','text'],False),
- tool('import_motion','Upload a user-selected local HY-compatible SMPL-H numeric NPZ (4 MiB, 30 FPS). Does not generate or retarget. id is a stable 32-hex import request ID; the resulting motion_id is mimp + id. If acknowledgement is lost, use workflow_recovery(kind=source,id=original_id), then its get_motion resume reference. Preserve the original ID and arguments on retry.',dict(id=prop(pattern='^[a-f0-9]{32}$'),file=prop(),text=prop(minLength=1,maxLength=2000)),['id','file','text'],False),
+ tool('import_motion','Upload a user-selected local HY-compatible SMPL-H numeric NPZ (12 MiB, 30 FPS, 2–3600 frames / 120 seconds). Does not generate or retarget. id is a stable 32-hex import request ID; the resulting motion_id is mimp + id. If acknowledgement is lost, use workflow_recovery(kind=source,id=original_id), then its get_motion resume reference. Preserve the original ID and arguments on retry.',dict(id=prop(pattern='^[a-f0-9]{32}$'),file=prop(),text=prop(minLength=1,maxLength=2000)),['id','file','text'],False),
  tool('retarget_motion','Retarget an existing/imported motion for an explicit robot. Default reuses a prior successful result and its ORIGINAL parameters, even if new parameters/preset/parent are supplied. Set force_new=true only when the user requests a newly computed version or parameter experiment; it consumes compute and preserves old results. parent_job_id records lineage but does not force computation. Use a new stable 32-hex id for a requested new version; preserve the SAME id and arguments for retries. Poll get_job and inspect actual result_version/execution.',dict(id=prop(pattern='^[a-f0-9]{32}$'),motion_id=prop(),robot=prop(),parameters=prop('object'),preset_id=prop(pattern='^[a-f0-9]{32}$'),preset_version=prop('integer',minimum=1),parent_job_id=prop(),force_new=prop('boolean',default=False)),['id','motion_id','robot'],False),
  tool('get_job','Check generation/retarget job once. Generation includes paginated motion items, original and effective prompt. Poll no faster than every 10 seconds.',dict(kind=prop(enum=['generate','retarget']),id=prop(),after=prop('integer',minimum=0)),['kind','id']),
  tool('cancel_job','Request cancellation of your generation or retarget job; committed results are preserved.',dict(kind=prop(enum=['generate','retarget']),id=prop()),['kind','id'],False),
@@ -64,6 +64,10 @@ def validate(schema, arguments):
             if not isinstance(value,dict):raise ValueError(key+' must be an object')
             if 'properties' in spec:validate(spec,value)
             if len(value)<spec.get('minProperties',0):raise ValueError('Empty '+key)
+        if spec['type']=='array':
+            if not isinstance(value,list) or not spec.get('minItems',0)<=len(value)<=spec.get('maxItems',10000):raise ValueError('Invalid '+key)
+            if 'items' in spec:
+                for item in value:validate(dict(properties={'item':spec['items']},required=['item']),{'item':item})
         if spec['type']=='string' and not isinstance(value,str):raise ValueError(key+' must be a string')
         if spec['type']=='number' and (type(value) not in (int,float) or not __import__('math').isfinite(value)):raise ValueError(key+' must be finite numeric')
         if spec['type']=='integer' and type(value) is not int:raise ValueError(key+' must be an integer')
@@ -135,9 +139,9 @@ def invoke(name, a, client=None):
         return Journal(client).submit('retarget',a['id'],payload,lambda:client.request('retarget',payload))
     if name=='import_motion':
         path=Path(a['file']).expanduser()
-        if not path.is_file() or path.stat().st_size>4*1024*1024:raise ValueError('Select a numeric NPZ file of at most 4 MiB')
-        with path.open('rb') as handle:data=handle.read(4*1024*1024+1)
-        if len(data)>4*1024*1024:raise ValueError('Import exceeds 4 MiB')
+        if not path.is_file() or path.stat().st_size>12*1024*1024:raise ValueError('Select a numeric NPZ file of at most 12 MiB')
+        with path.open('rb') as handle:data=handle.read(12*1024*1024+1)
+        if len(data)>12*1024*1024:raise ValueError('Import exceeds 12 MiB')
         payload=dict(id=a['id'],text=a['text'],npz_base64=base64.b64encode(data).decode())
         return Journal(client).submit('source',a['id'],payload,lambda:client.request('import',payload))
     if name=='get_job':

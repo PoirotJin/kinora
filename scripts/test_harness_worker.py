@@ -169,6 +169,16 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result['stop_reason'], 'max_seconds')
         self.assertEqual(completed, [])
 
+    def test_build_service_wires_real_legacy_store(self):
+        import tempfile
+        from pathlib import Path
+        from scripts.harness_worker import _build_service
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _build_service(Path(tmp))
+            self.assertIsNotNone(service.legacy)
+            self.assertTrue(hasattr(service.legacy, 'catalog'))
+            self.assertIsNotNone(service.legacy.preview_cache)
+
 
 if __name__ == '__main__':
     unittest.main()

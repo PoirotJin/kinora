@@ -178,7 +178,7 @@ def handle(handler, parsed, write, user):
         if path == BASE + '/tasks':
             if write:
                 return handler.send(201, svc.create(user, create_input(handler.body(limit=24576))))
-            if set(query) - {'limit', 'after', 'grouped'}:
+            if set(query) - {'limit', 'after', 'grouped'} or any(len(v) != 1 for v in query.values()):
                 raise ValueError('不支持的任务筛选')
             return handler.send(200, svc.tasks(user, query))
         if path == BASE + '/splice-preview' and write:

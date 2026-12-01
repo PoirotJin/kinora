@@ -86,6 +86,8 @@ def change(store,user,value):
         from gadget_library import detail
         if action=='add':detail(store,mid,user)
         elif not isinstance(mid,str):raise ValueError('Invalid motion ID')
+    elif mid is not None:
+        raise ValueError('Invalid motion ID')
     now=time.time();owner=user['username']
     with closing(store.reviews()) as db,db:
         db.execute('BEGIN IMMEDIATE')
@@ -96,18 +98,24 @@ def change(store,user,value):
                 db.execute('INSERT INTO collection_events(owner,collection_id,motion_id,action,at) VALUES(?,?,?,?,?)',(owner,key,None,'delete',now))
             return {'ok':True,'id':key,'deleted':True}
         if action=='remove' and not prior:return {'ok':True,'id':key}
+        if action=='rename':
+            if not prior:
+                raise CollectionMissing('集合已删除或不可用，无法重命名。')
+            db.execute('UPDATE motion_collections SET name=?,updated=? WHERE owner=? AND id=?',(name,now,owner,key))
+            return {'ok':True,'id':key}
         if require_existing and not prior:
             raise CollectionMissing('集合已删除或不可用，请选择其他集合。')
         if not prior and db.execute('SELECT count(*) FROM motion_collections WHERE owner=?',(owner,)).fetchone()[0]>=100:raise ValueError('最多 100 个集合')
         db.execute('INSERT OR IGNORE INTO motion_collections VALUES(?,?,?,?)',(owner,key,name,now))
-        if action=='rename':db.execute('UPDATE motion_collections SET name=?,updated=? WHERE owner=? AND id=?',(name,now,owner,key))
+        if action=='create':
+            return {'ok':True,'id':key}
         elif action=='add':
             exists=db.execute('SELECT 1 FROM collection_items WHERE owner=? AND collection_id=? AND motion_id=?',(owner,key,mid)).fetchone()
             if not exists and db.execute('SELECT count(*) FROM collection_items WHERE owner=? AND collection_id=?',(owner,key)).fetchone()[0]>=MAX_COLLECTION_ITEMS:raise ValueError('每集合最多 1000 个动作')
             if not exists:
                 db.execute('INSERT INTO collection_items VALUES(?,?,?,?)',(owner,key,mid,now))
                 db.execute('INSERT INTO collection_events(owner,collection_id,motion_id,action,at) VALUES(?,?,?,?,?)',(owner,key,mid,action,now))
-        else:
+        elif action=='remove':
             if db.execute('DELETE FROM collection_items WHERE owner=? AND collection_id=? AND motion_id=?',(owner,key,mid)).rowcount:
                 db.execute('INSERT INTO collection_events(owner,collection_id,motion_id,action,at) VALUES(?,?,?,?,?)',(owner,key,mid,action,now))
     return {'ok':True,'id':key}

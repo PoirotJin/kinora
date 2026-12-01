@@ -227,6 +227,29 @@ class RealServiceRoutes(unittest.TestCase):
         self.assertEqual(len(preview['joints'][0]), 52)
         self.assertEqual(preview['quality']['semantic'], 'unknown')
 
+    def test_tasks_route_paginates_with_after_cursor_and_rejects_duplicate_query_keys(self):
+        created = []
+        for idx in range(3):
+            status, task = self.call(body={**self.value, 'request_id': f'page-req-{idx}'})
+            self.assertEqual(status, 201)
+            created.append(task['id'])
+        seen = []
+        cursor = None
+        while True:
+            path = '/api/harness/tasks?limit=1' + (f'&after={cursor}' if cursor else '')
+            status, page = self.call(path)
+            self.assertEqual(status, 200)
+            self.assertLessEqual(len(page['items']), 1)
+            seen.extend(item['id'] for item in page['items'])
+            cursor = page['next_after']
+            if cursor is None:
+                break
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(set(seen), set(created))
+        for bad in ('/api/harness/tasks?limit=1&limit=2', '/api/harness/tasks?after=a&after=b'):
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                self.call(bad)
+
 
 class BrowserSessionRoutes(unittest.TestCase):
     """Use the existing HTTP/account fixture to exercise the real entry point."""
@@ -550,6 +573,47 @@ class BrowserSessionRoutes(unittest.TestCase):
         self.assertEqual(rec_gen['state'], 'succeeded')
         self.assertEqual(len(rec_gen['candidates']), 1)
         self.assertIn('预览确认', rec_gen['result']['message'])
+
+    def test_cancelling_non_root_actor_cancels_entire_paired_and_multi_scene(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from g2h.generation_backend import KIMODO_MODEL
+        from harness_service import HarnessService
+        from review_custom import Custom
+
+        fixture = self.fixture
+        root = fixture.server.store.root
+        cases = [
+            ('paired-scene', dict(request_id='stop-nonroot-paired', kind='handshake', duration=3)),
+            ('multi-scene', dict(request_id='stop-nonroot-multi', duration=3, actors=[{'id': 'R1'}, {'id': 'R2'}])),
+        ]
+        with patch.dict('os.environ', {'MOTIONFARM_GENERATOR_MODEL': KIMODO_MODEL, 'MOTIONFARM_HARNESS_ENABLE_GENERATION': '1'}), \
+             patch('harness_service.kimodo_readiness', return_value={'available': True}), \
+             patch('g2h.generation_backend.kimodo_readiness', return_value={'available': True}):
+            for endpoint, body in cases:
+                with self.subTest(endpoint=endpoint):
+                    code, group = fixture.call('/api/harness/' + endpoint, body=body)
+                    self.assertEqual(code, 202, group)
+                    members = group.get('actors_group') or [group, group['pair']]
+                    member_ids = [m.get('id') or m['task_id'] for m in members]
+                    # Cancel using the SECOND (non-root) actor's task id.
+                    second_id = member_ids[1]
+                    status, cancelled = fixture.call(f'/api/harness/tasks/{second_id}/cancel', body={})
+                    self.assertEqual(status, 200, cancelled)
+                    self.assertEqual(cancelled['status'], 'cancelled')
+                    if endpoint == 'paired-scene':
+                        self.assertEqual(cancelled['pair']['task_id'], member_ids[0])
+                        self.assertEqual(cancelled['pair']['status'], 'cancelled')
+                    else:
+                        self.assertEqual([a['status'] for a in cancelled['actors_group']], ['cancelled'] * len(member_ids))
+                    restarted = HarnessService(root)
+                    for actor in member_ids:
+                        detail = restarted.store.get_task('alice', actor)
+                        self.assertEqual(detail['status'], 'cancelled')
+                        job = detail['operations'][0]['handle']['request_id']
+                        with closing(Custom(root).db()) as db:
+                            row = db.execute('SELECT status,cancel FROM requests WHERE id=?', (job,)).fetchone()
+                            self.assertEqual(tuple(row), ('cancelled', 1))
 
 
 if __name__ == '__main__':

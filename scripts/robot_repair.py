@@ -37,7 +37,7 @@ def _complete_trajectory(path, file_id, robot, motion, expected_frames):
 
 
 def repair_source(folder, row, user):
-    if row['owner'] != user['username']:
+    if row['owner'] != user['username'] or row.get('source_quarantined') or row.get('result_corrupt'):
         return None
     if row['status'] == 'failed':
         path = folder / 'quarantine' / 'result.npz'

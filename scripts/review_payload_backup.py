@@ -195,10 +195,16 @@ def backup(root, target, cold=None, max_bytes=30_000_000_000, rate=25_000_000, m
                 raise ValueError('A fresh restore-verified metadata backup is required before payload copy')
             report['metadata_snapshot']={k:metadata[k] for k in ('id','created')}
         candidates = inventory(root, cold, max_files)
-        def reusable(tier, base, path):
+        def pending_size(tier, base, path):
+            try:
+                cur_stamp = fingerprint(path)
+            except FileNotFoundError:
+                return 0
             entry = cache.get((tier, str(path.relative_to(base))), {})
-            return same_inode_state(entry.get('fingerprint'), fingerprint(path)) and stored_path(objects / entry.get('sha256', 'missing')).is_file()
-        changed = sum(p.stat().st_size for tier, base, p in candidates if not reusable(tier, base, p))
+            if same_inode_state(entry.get('fingerprint'), cur_stamp) and stored_path(objects / entry.get('sha256', 'missing')).is_file():
+                return 0
+            return cur_stamp[2]
+        changed = sum(pending_size(tier, base, p) for tier, base, p in candidates)
         if changed > max_bytes or shutil.disk_usage(target).free - changed < 30_000_000_000:
             raise ValueError('Backup exceeds IO budget or 30 GB free-space reserve')
         sample_keys = set()
@@ -215,7 +221,11 @@ def backup(root, target, cold=None, max_bytes=30_000_000_000, rate=25_000_000, m
                 atomic_json(target/'progress.json',dict(created=time.time(),snapshot=report['id'],processed=index,total=len(candidates),copied_bytes=report['copied_bytes'],reused=report['reused'],complete=False))
             relative = str(source.relative_to(base))
             old = cache.get((tier, relative))
-            cur_stamp = fingerprint(source)
+            try:
+                cur_stamp = fingerprint(source)
+            except FileNotFoundError as exc:
+                report['skipped'].append(dict(tier=tier, path=relative, reason=str(exc)))
+                continue
             if old and same_inode_state(old.get('fingerprint'), cur_stamp) and stored_path(objects / old['sha256']).is_file():
                 object_path=stored_path(objects / old['sha256'])
                 cur_obj_fp=fingerprint(object_path)

@@ -241,6 +241,25 @@ class Backfill(unittest.TestCase):
             for mid, flag in ((mids[0], 'possible_direction_mismatch'), (mids[1], 'possible_narrow_stance')):
                 self.assertIn(flag, learning.screening(root, mid)['flags'])
 
+    def test_analyze_rejects_bad_coordinate_width_and_non_finite_values(self):
+        rec = walker('A person walks forward.')
+        bad_shape = {**rec, 'motion': {**rec['motion'], 'native_keypoints3d': np.zeros((10, 22, 2))}}
+        with self.assertRaises(ValueError):
+            analyze(bad_shape)
+        nan_kp = np.array(rec['motion']['native_keypoints3d'], copy=True)
+        nan_kp[0, 0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            analyze({**rec, 'motion': {**rec['motion'], 'native_keypoints3d': nan_kp}})
+        inf_tr = np.array(rec['motion']['native_transl'], copy=True)
+        inf_tr[0, 2] = np.inf
+        with self.assertRaises(ValueError):
+            analyze({**rec, 'motion': {**rec['motion'], 'native_transl': inf_tr}})
+        # Degenerate hips fallback with non-finite root rotation must also raise ValueError.
+        zero_hips = np.zeros_like(rec['motion']['native_keypoints3d'])
+        bad_rot = np.full((len(zero_hips), 3, 3), np.nan)
+        with self.assertRaises(ValueError):
+            analyze({**rec, 'motion': {**rec['motion'], 'native_keypoints3d': zero_hips, 'native_root_rotations_mat': bad_rot}})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -16,6 +16,13 @@ PROJECT = Path(__file__).resolve().parents[1]
 ACTIVE = ('queued', 'running', 'stopping')
 
 
+def _python_command(*arguments):
+    wrapper = PROJECT / 'commands/python_on_jfc.sh'
+    if wrapper.is_file():
+        return ['bash', str(wrapper), *arguments]
+    return [sys.executable, *arguments]
+
+
 class Production:
     def __init__(self, root, config, *, worker=False):
         self.worker = worker
@@ -275,7 +282,7 @@ class Production:
         env=dict(os.environ)
         if gpu_fd is None:env.pop('MOTIONFARM_GPU_FD',None)
         else:env['MOTIONFARM_GPU_FD']=str(gpu_fd)
-        child = subprocess.Popen(['bash',str(PROJECT/'python3'),*arguments],
+        child = subprocess.Popen(_python_command(*arguments),
             pass_fds=() if gpu_fd is None else (gpu_fd,),env=env)
         # A stop request lets the current API request / inference stage finish.
         # Collector checks STOP between stages and preserves completed records.

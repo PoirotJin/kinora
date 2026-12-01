@@ -4,7 +4,7 @@ import hashlib
 
 def capabilities():
     from retarget_parameters import schema
-    from g2h.generation_backend import current_recipe, HY_MODEL, KIMODO_MODEL, kimodo_paths, kimodo_readiness
+    from g2h.generation_backend import current_recipe, HY_MODEL, KIMODO_MODEL, KIMODO_MAX_SECONDS, kimodo_paths, kimodo_readiness
     p=Path(__file__).resolve().parents[1];checkpoint=p/'ckpts/tencent/HY-Motion-1.0/latest.ckpt';config=checkpoint.parent/'config.yml'
     model=dict(id='HY-Motion-1.0',identity_kind='file-stat-v1',identity_available=False)
     if checkpoint.exists():
@@ -21,7 +21,7 @@ def capabilities():
         ready = readiness['available']
         kimodo = dict(id=KIMODO_MODEL, identity_kind='file-stat-v1', identity_available=checkpoint.is_file(),
                       default=recipe['model'] == KIMODO_MODEL, readiness='ready' if ready else 'requires_runtime_preflight',
-                      assets_present=ready, duration_min_seconds=1, duration_max_seconds=10,
+                      assets_present=ready, duration_min_seconds=1, duration_max_seconds=KIMODO_MAX_SECONDS,
                       source_skeleton='somaskel77', output_representation='human_smplh_y_up_v1')
         if checkpoint.is_file():
             stat=checkpoint.stat();kimodo.update(bytes=stat.st_size,mtime_ns=stat.st_mtime_ns)

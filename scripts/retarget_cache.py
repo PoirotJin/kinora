@@ -11,9 +11,11 @@ import threading
 
 PROJECT = Path(__file__).resolve().parents[1]
 FILES = ('result.npz', 'preview.json', 'quality.json')
-ADAPTERS = ('retarget_engine.py', 'retarget_pose.py', 'retarget_parameters.py',
+ADAPTERS = ('retarget_engine.py', 'fast_retarget_engine.py', 'retarget_pose.py', 'retarget_parameters.py',
             'retarget_limits.py', 'robot_dynamics.py','robot_diagnostics.py','retarget_quality.py', 'retarget_clearance.py', 'retarget_dispatch.py')
 _models = {}
+_accel_probes = {}
+_accel_digests = {}
 _lock = threading.Lock()
 
 def digest(path):
@@ -49,22 +51,173 @@ def sealed_result_matches(folder, names=('result.npz', 'quality.json')):
         return False
     return True
 
-def has_fast_engine():
-    if os.environ.get('KINORA_DISABLE_FAST_RETARGET') == '1':
-        return False
-    if not (PROJECT / 'scripts/fast_retarget_engine.py').exists():
-        return False
-    try:
-        import importlib.util
-        return importlib.util.find_spec('kinora_retarget_accel') is not None
-    except Exception:
-        return False
+def retarget_python():
+    venv_py = PROJECT / '.retarget-venv/bin/python'
+    return venv_py if venv_py.is_file() else Path(sys.executable)
 
-def engine_for(root, mid, robot):
-    if mid.startswith('mimp'): return 'gadget_retarget_engine.py'
-    if has_fast_engine():
+
+def _same_interpreter(py: Path) -> bool:
+    return os.path.abspath(str(py)) == os.path.abspath(sys.executable)
+
+
+def _accel_probe_key(py: Path):
+    stamps = []
+    for fn in (os.lstat, os.stat):
+        try:
+            s = fn(py)
+            stamps.append((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+        except OSError:
+            stamps.append(None)
+    venv_root = py.parent.parent
+    cfg = venv_root / 'pyvenv.cfg'
+    try:
+        s = cfg.stat()
+        stamps.append(('pyvenv.cfg', s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    except OSError:
+        pass
+    for sp in sorted(venv_root.glob('lib/python*/site-packages')):
+        try:
+            s = sp.stat()
+            stamps.append((str(sp), s.st_mtime_ns, s.st_ctime_ns))
+            for entry in sorted(sp.glob('kinora_retarget_accel*')):
+                es = entry.stat()
+                stamps.append((str(entry), es.st_size, es.st_mtime_ns, es.st_ctime_ns))
+        except OSError:
+            pass
+    return (os.path.abspath(str(py)), tuple(stamps))
+
+
+def _probe_accel_spec(py: Path):
+    if _same_interpreter(py):
+        import importlib.util
+        spec = importlib.util.find_spec('kinora_retarget_accel')
+        if spec is None:
+            return None
+        if spec.submodule_search_locations:
+            pkg_root = Path(next(iter(spec.submodule_search_locations))).resolve()
+        elif spec.origin and spec.origin not in ('built-in', 'frozen'):
+            pkg_root = Path(spec.origin).resolve()
+        else:
+            return None
+        dist_version = None
+        try:
+            from importlib.metadata import version as dist_ver
+            dist_version = dist_ver('kinora-retarget-accel')
+        except Exception:
+            pass
+        return pkg_root, dist_version
+    if not py.is_file():
+        return None
+    cache_key = _accel_probe_key(py)
+    with _lock:
+        if cache_key in _accel_probes:
+            cached = _accel_probes[cache_key]
+            if cached is None or cached[0].exists():
+                return cached
+    probe = (
+        "import importlib.util, json\n"
+        "s = importlib.util.find_spec('kinora_retarget_accel')\n"
+        "if not s:\n"
+        "  print('null')\n"
+        "else:\n"
+        "  locs = list(s.submodule_search_locations or [])\n"
+        "  root = locs[0] if locs else (s.origin if s.origin not in (None, 'built-in', 'frozen') else None)\n"
+        "  v = None\n"
+        "  if root:\n"
+        "    try:\n"
+        "      from importlib.metadata import version as _v; v = _v('kinora-retarget-accel')\n"
+        "    except Exception: pass\n"
+        "    print(json.dumps({'root': root, 'version': v}))\n"
+        "  else:\n"
+        "    print('null')\n"
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='1',
+               OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1', CUDA_VISIBLE_DEVICES='')
+    res = subprocess.run([str(py), '-c', probe], env=env, capture_output=True, text=True, timeout=10, check=False)
+    found = None
+    if res.returncode == 0:
+        info = json.loads((res.stdout or '').strip() or 'null')
+        if isinstance(info, dict) and info.get('root'):
+            found = (Path(info['root']).resolve(), info.get('version'))
+    with _lock:
+        if len(_accel_probes) > 32:
+            _accel_probes.clear()
+        _accel_probes[cache_key] = found
+    return found
+
+
+def _accel_package_digest(pkg_root: Path, dist_version=None):
+    if pkg_root.is_file():
+        files = [(pkg_root.name, pkg_root)]
+    elif pkg_root.is_dir():
+        files = [
+            (p.relative_to(pkg_root).as_posix(), p)
+            for p in sorted(pkg_root.rglob('*'))
+            if p.is_file() and '__pycache__' not in p.parts and p.suffix not in ('.pyc', '.pyo')
+        ]
+    else:
+        return None
+    if not files:
+        return None
+    stamps = []
+    for rel, path in files:
+        s = path.stat()
+        stamps.append((rel, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    dkey = (str(pkg_root), dist_version, tuple(stamps))
+    with _lock:
+        cached = _accel_digests.get(dkey)
+        if cached is not None:
+            return dict(cached)
+    h = hashlib.sha256()
+    if dist_version:
+        h.update(b'version\0' + str(dist_version).encode() + b'\0')
+    for rel, path in files:
+        h.update(rel.encode() + b'\0' + digest(path).encode() + b'\n')
+    sig = dict(version=dist_version or 'unknown', sha256=h.hexdigest(), files=len(files))
+    with _lock:
+        if len(_accel_digests) > 32:
+            _accel_digests.clear()
+        _accel_digests[dkey] = dict(sig)
+    return sig
+
+
+def accel_runtime_signature(*, interpreter=None):
+    if os.environ.get('KINORA_DISABLE_FAST_RETARGET') == '1':
+        return None
+    if not (PROJECT / 'scripts/fast_retarget_engine.py').is_file():
+        return None
+    py = Path(interpreter) if interpreter is not None else retarget_python()
+    try:
+        found = _probe_accel_spec(py)
+        return _accel_package_digest(*found) if found else None
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def has_fast_engine(*, interpreter=None):
+    return accel_runtime_signature(interpreter=interpreter) is not None
+
+
+def _can_use_fast_engine(execution):
+    if execution is None:
+        return True
+    from retarget_parameters import validate
+    parsed = json.loads(execution) if isinstance(execution, str) else execution
+    if not isinstance(parsed, dict):
+        return False
+    return (not parsed.get('preset')
+            and not parsed.get('parent_job_id')
+            and validate(parsed.get('parameters', {})) == validate({}))
+
+
+def engine_for(root, mid, robot, execution=None):
+    if robot.startswith('robot_'):
+        return 'custom_robot_engine.py'
+    if mid.startswith(('mimp', 'ma_')):
+        return 'gadget_retarget_engine.py'
+    if _can_use_fast_engine(execution) and has_fast_engine():
         return 'fast_retarget_engine.py'
-    return 'retarget_engine.py' 
+    return 'retarget_engine.py'
 
 def effective(execution):
     from retarget_parameters import validate, VERSION
@@ -148,7 +301,7 @@ def identity(root, mid, robot, execution, detail=None, *, owner=None):
         location = detail.get('location')
         if not isinstance(location, dict) or not location.get('sha256'): return None
         source = location['sha256']
-    engine = engine_for(root, mid, robot)
+    engine = engine_for(root, mid, robot, execution)
     names = set(ADAPTERS) | {engine, 'retarget_robots.py', 'retarget_cache.py'}
     code = {name: digest(PROJECT / 'scripts' / name) for name in sorted(names)}
     package = PROJECT / 'third_party/holosoma/holosoma_retargeting'
@@ -162,10 +315,17 @@ def identity(root, mid, robot, execution, detail=None, *, owner=None):
     from g2h.human_rig import load
     rest, parents = load()
     template = hashlib.sha256(rest.tobytes() + parents.tobytes()).hexdigest()
+    accel_runtime = (
+        accel_runtime_signature()
+        if engine == 'fast_retarget_engine.py'
+        or (engine == 'gadget_retarget_engine.py' and _can_use_fast_engine(execution))
+        else None
+    )
     from retarget_quality import retarget_requires_dynamics
     body = dict(version=1, motion_id=mid, source_sha256=source, robot=robot,
                 execution=effective(execution), engine=engine, code=code,
                 template=template, model=model_signature(robot),
+                accel_runtime=accel_runtime,
                 dynamics_required=retarget_requires_dynamics())
     body['key'] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     return body
@@ -226,10 +386,30 @@ def reuse(queue, db, key, owner, mid, robot, execution, context, *, reuse_prior_
                 proof = json.loads(proof_path.read_text())
                 previous = effective(row['execution'])
                 expected_key = context['key']
-                if previous != effective(execution):
-                    if not reuse_prior_parameters: continue
-                    expected_context = {k:v for k,v in context.items() if k != 'key'}
+                if previous != effective(execution) and not reuse_prior_parameters:
+                    continue
+                if reuse_prior_parameters:
+                    expected_context = {k: v for k, v in context.items() if k != 'key'}
                     expected_context['execution'] = previous
+                    if 'engine' in expected_context:
+                        prev_engine = engine_for(queue.root, mid, robot, row['execution'])
+                        if prev_engine != expected_context['engine'] and isinstance(expected_context.get('code'), dict):
+                            prev_code = dict(expected_context['code'])
+                            old_engine = expected_context['engine']
+                            keep_scripts = set(ADAPTERS) | {'retarget_robots.py', 'retarget_cache.py', prev_engine}
+                            if old_engine not in keep_scripts:
+                                prev_code.pop(old_engine, None)
+                            prev_code[prev_engine] = digest(PROJECT / 'scripts' / prev_engine)
+                            expected_context['code'] = prev_code
+                        expected_context['engine'] = prev_engine
+                    if 'accel_runtime' in expected_context:
+                        prev_engine = expected_context.get('engine') or engine_for(queue.root, mid, robot, row['execution'])
+                        expected_context['accel_runtime'] = (
+                            accel_runtime_signature()
+                            if prev_engine == 'fast_retarget_engine.py'
+                            or (prev_engine == 'gadget_retarget_engine.py' and _can_use_fast_engine(row['execution']))
+                            else None
+                        )
                     expected_key = hashlib.sha256(json.dumps(expected_context, sort_keys=True).encode()).hexdigest()
                 if proof.get('context', {}).get('key') != expected_key: continue
                 if any(digest(folder / n) != proof['files'].get(n) for n in FILES): continue

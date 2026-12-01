@@ -74,6 +74,19 @@ class DirectionTests(unittest.TestCase):
         for query in ('抬右手', '右手向左挥动', 'raise the right hand', 'lift left leg', 'walking', '转弯', 'm0000c0fi'):
             self.assertIsNone(constrain(query, prepare([])), query)
 
+    def test_ordered_query_on_empty_catalog_returns_empty_bool_mask(self):
+        for query in ('walk left then right', 'left then right', '先向右再向左'):
+            mask = constrain(query, prepare([]))
+            self.assertIsNotNone(mask, query)
+            self.assertEqual(mask.dtype, bool)
+            self.assertEqual(len(mask), 0)
+
+    def test_consecutive_normalized_directions_collapse_in_ordered_queries(self):
+        self.assertTrue(self.matches('left then right', 'A person steps left, turns left, then walks right.'))
+        self.assertTrue(self.matches('先向左再向右', 'A person steps left, turns left, then walks right.'))
+        self.assertFalse(self.matches('left then right', 'A person steps right, turns left, then walks right.'))
+        self.assertFalse(self.matches('left then right', 'A person steps left, walks right, then turns left.'))
+
 
 if __name__ == '__main__':
     unittest.main()

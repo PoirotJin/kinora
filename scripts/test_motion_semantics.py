@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from g2h.motion_semantics import analyze, human, robot, requirements, sequence
+from g2h.motion_semantics import analyze, for_record, human, robot, requirements, sequence
 from g2h.semantic_queue import reject, batch_state, quarantine_bytes
 from g2h.collection_store import CollectionStore
 
@@ -191,6 +191,18 @@ class SemanticsTests(unittest.TestCase):
             source2.write_bytes(b'fixture')
             r2 = reject(store, dict(id=r1['next_task_id'], spec=next_spec, motion=str(source2)), dict(status='fail', reasons=['要求后退']), max_attempts=2)
             self.assertIsNone(r2['next_task_id'])
+
+    def test_scene_none_does_not_downgrade_fail_to_review(self):
+        p = np.column_stack((np.zeros(60), np.zeros(60), np.linspace(0, 2, 60)))
+        rot = np.broadcast_to(np.eye(3), (60, 3, 3)).copy()
+        motion = {'native_transl': p, 'native_root_rotations_mat': rot, 'fps': 30}
+        report = for_record({'text': 'A person walks backward slowly.', 'motion': motion, 'scene': None})
+        self.assertEqual(report['status'], 'fail')
+        self.assertTrue(report['reasons'])
+        report2 = for_record({'text': 'A person walks backward slowly.', 'motion': {**motion, 'scene_spec_json': None}})
+        self.assertEqual(report2['status'], 'fail')
+        report3 = for_record({'text': 'A person walks backward slowly.', 'motion': motion, 'scene': {'objects': []}})
+        self.assertEqual(report3['status'], 'review')
 
 
 if __name__=='__main__':unittest.main()

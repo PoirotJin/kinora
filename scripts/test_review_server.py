@@ -283,6 +283,8 @@ class ReviewTests(unittest.TestCase):
             self.assertIn(token, nginx_text)
 
         auth = Auth(self.root / 'review')
+        auth.create('jfc', 'temporary-pass-123', role='admin')
+        admin_token = auth.change_password('jfc', 'temporary-pass-123', 'admin-password-456')
         auth.create('alice', 'temporary-pass-123')
         token = auth.change_password('alice', 'temporary-pass-123', 'user-password-456')
         with Server(('127.0.0.1', 0), Handler) as server:
@@ -301,10 +303,17 @@ class ReviewTests(unittest.TestCase):
             try:
                 base = f'http://127.0.0.1:{server.server_port}'
                 dl_base = f'http://127.0.0.1:{downloads.server_port}'
-                # Missing archive shard returns 404 when mounted; offline cold disk returns 503.
-                miss_req = urllib.request.Request(
+                # /api/storage/archive is admin-only; missing shard returns 404 when mounted and 503 when offline.
+                user_req = urllib.request.Request(
                     base + '/api/storage/archive?topic=walking&shard=999999',
                     headers={'Cookie': 'mf_session=' + token},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as user_err:
+                    urllib.request.urlopen(user_req, timeout=4)
+                self.assertEqual(user_err.exception.code, 403)
+                miss_req = urllib.request.Request(
+                    base + '/api/storage/archive?topic=walking&shard=999999',
+                    headers={'Cookie': 'mf_session=' + admin_token},
                 )
                 with self.assertRaises(urllib.error.HTTPError) as miss_err:
                     urllib.request.urlopen(miss_req, timeout=4)
@@ -377,6 +386,228 @@ class ReviewTests(unittest.TestCase):
         log_path = custom.folder / 'custom_err_1.log'
         log_path.write_text('Traceback ...\nRuntimeError: ValueError: 显存分配失败\n')
         self.assertEqual(custom._failure_reason(self.root / 'topics/custom', 'custom_err_1', [0]), '显存分配失败')
+
+    def test_permission_error_status_mapping_and_storage_download_503(self):
+        import errno
+        from unittest.mock import patch
+        from g2h.resource_quota import QuotaExceeded
+        auth = Auth(self.root / 'review')
+        auth.create('jfc', 'temporary-pass-123', role='admin')
+        admin_token = auth.change_password('jfc', 'temporary-pass-123', 'admin-password-456')
+        with Server(('127.0.0.1', 0), Handler) as server:
+            server.store = self.store
+            server.web = self.root
+            server.auth = auth
+            server.storage = Mock()
+            server.monitor = Mock()
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                def get(path):
+                    req = urllib.request.Request(base + path, headers={'Cookie': 'mf_session=' + admin_token})
+                    try:
+                        with urllib.request.urlopen(req, timeout=4) as resp:
+                            return resp.status, json.load(resp)
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.load(err)
+                # OS PermissionError -> 503 without leaking filesystem paths.
+                with patch.object(self.store, 'listing', side_effect=PermissionError(errno.EACCES, 'Permission denied', '/secret/private/key.pem')):
+                    code, body = get('/api/motions')
+                    self.assertEqual(code, 503)
+                    self.assertNotIn('/secret/private/key.pem', body['error'])
+                    self.assertNotIn('Permission denied', body['error'])
+                # Non-rate-limit auth PermissionError -> 403.
+                with patch.object(self.store, 'listing', side_effect=PermissionError('需要管理员权限')):
+                    self.assertEqual(get('/api/motions')[0], 403)
+                # QuotaExceeded & rate-limit throttle -> 429.
+                with patch.object(self.store, 'listing', side_effect=QuotaExceeded('配额不足')):
+                    self.assertEqual(get('/api/motions')[0], 429)
+                with patch.object(self.store, 'listing', side_effect=PermissionError('登录尝试过于频繁，请 10 分钟后重试')):
+                    self.assertEqual(get('/api/motions')[0], 429)
+                # Offline cold disk on /api/storage/download -> 503.
+                server.storage.download.side_effect = RuntimeError('冷存储未挂载')
+                self.assertEqual(get('/api/storage/download?id=job1')[0], 503)
+            finally:
+                server.shutdown(); thread.join(timeout=3)
+
+    def test_fresh_root_managed_ma_assets_harness_404_and_port_zero(self):
+        import subprocess
+        import sys
+        from g2h.motion_assets import MotionAssets
+        rig_dir = Path(__file__).resolve().parents[1] / 'data/human_rig'
+        with tempfile.TemporaryDirectory() as fresh_tmp:
+            fresh = Path(fresh_tmp)
+            cfg = fresh / 'topics.json'
+            cfg.write_text(json.dumps({'topics': [{'id': 'walking', 'name': '走路', 'definition': 'walking'}]}))
+            store = Store(fresh, cfg, rig_dir)
+            auth = Auth(fresh / 'review')
+            tokens = {}
+            for name, role in (('jfc', 'admin'), ('alice', 'user'), ('bob', 'user')):
+                auth.create(name, 'temporary-pass-123', role=role)
+                tokens[name] = auth.change_password(name, 'temporary-pass-123', 'changed-password-456')
+            template = np.fromfile(rig_dir / 'j_template.bin', dtype=np.float32).reshape(52, 3)
+            frames = 12
+            kp = np.broadcast_to(template[None, :, :], (frames, 52, 3)).copy()
+            kp[:, :, 1] += 0.9
+            transl = np.zeros((frames, 3), dtype=np.float32)
+            transl[:, 2] = np.linspace(0.0, 0.4, frames, dtype=np.float32)
+            kp += transl[:, None, :]
+            asset = MotionAssets(fresh).register('alice', {
+                'fps': np.array(30.0, dtype=np.float32),
+                'native_keypoints3d': kp,
+                'native_transl': transl,
+                'smpl_poses': np.zeros((frames, 156), dtype=np.float32),
+            }, description='A person walks forward smoothly.')
+            ma_id = asset['motion_id']
+            with Server(('127.0.0.1', 0), Handler) as server:
+                server.store = store
+                server.web = fresh
+                server.auth = auth
+                server.storage = Mock()
+                server.monitor = Mock()
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    base = f'http://127.0.0.1:{server.server_port}'
+                    def call(path, who='jfc'):
+                        req = urllib.request.Request(base + path, headers={'Cookie': 'mf_session=' + tokens[who]})
+                        try:
+                            with urllib.request.urlopen(req, timeout=6) as resp:
+                                raw = resp.read()
+                                return resp.status, resp.headers.get('Content-Type', ''), raw
+                        except urllib.error.HTTPError as err:
+                            return err.code, err.headers.get('Content-Type', ''), err.read()
+                    # Fresh root without prompts.sqlite3 returns 200 empty across browse/search/agent endpoints.
+                    for endpoint in ('/api/motions', '/api/library/search', '/api/library/find', '/api/personal/motions', '/api/agent'):
+                        code, _, raw = call(endpoint, 'jfc')
+                        self.assertEqual(code, 200, (endpoint, raw))
+                    self.assertFalse((fresh / 'prompts.sqlite3').exists())
+                    # Missing/unauthorized harness task returns 404 with clean unquoted text (#12.4).
+                    code, _, raw = call('/api/harness/tasks/missing-task-id', 'alice')
+                    self.assertEqual(code, 404)
+                    self.assertEqual(json.loads(raw)['error'], 'Task not found')
+                    # Owner-scoped ma_ endpoints succeed for alice and deny bob AND admin jfc.
+                    for endpoint, expect_bin in (
+                        (f'/api/motions/{ma_id}', False),
+                        (f'/api/motions/{ma_id}/preview', False),
+                        (f'/api/motions/{ma_id}/preview.bin', True),
+                        (f'/api/motions/{ma_id}/thumbnail', False),
+                        (f'/api/research/preview?id={ma_id}', False),
+                        (f'/api/research/report?id={ma_id}', False),
+                    ):
+                        code, ctype, raw = call(endpoint, 'alice')
+                        self.assertEqual(code, 200, (endpoint, raw[:200]))
+                        if expect_bin:
+                            self.assertIn('application/vnd.motionfarm.preview', ctype)
+                            self.assertTrue(raw)
+                        else:
+                            payload = json.loads(raw)
+                            self.assertIsInstance(payload, dict)
+                        for other in ('bob', 'jfc'):
+                            denied, _, _ = call(endpoint, other)
+                            self.assertEqual(denied, 403, (endpoint, other))
+                finally:
+                    server.shutdown(); thread.join(timeout=3)
+            # --port 0 prints real bound port and accepts browser POST with that Origin (#12.2).
+            proc = subprocess.Popen(
+                [sys.executable, '-u', str(Path(__file__).resolve().with_name('review_server.py')),
+                 '--host', '127.0.0.1', '--port', '0', '--root', str(fresh)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                import re
+                bound_port = None
+                for _ in range(50):
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    m = re.search(r'http://127\.0\.0\.1:(\d+)', line)
+                    if m:
+                        bound_port = int(m.group(1))
+                        break
+                self.assertIsNotNone(bound_port)
+                self.assertGreater(bound_port, 0)
+                origin = f'http://127.0.0.1:{bound_port}'
+                req = urllib.request.Request(
+                    origin + '/api/auth/login',
+                    data=json.dumps({'username': 'alice', 'password': 'changed-password-456'}).encode(),
+                    headers={'Content-Type': 'application/json', 'X-MotionFarm-Request': '1', 'Origin': origin},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill(); proc.wait(timeout=5)
+
+    def test_download_content_type_security_headers_and_malformed_sibling_cookie(self):
+        import os
+        from unittest.mock import patch
+        auth = Auth(self.root / 'review')
+        auth.create('alice', 'temporary-pass-123')
+        token = auth.change_password('alice', 'temporary-pass-123', 'user-password-456')
+        releases = self.root / 'desktop-releases'
+        releases.mkdir()
+        artifacts = {
+            'kinora.dmg': (b'dmg-bytes', 'application/x-apple-diskimage'),
+            'kinora.deb': (b'deb-bytes', 'application/vnd.debian.binary-package'),
+            'kinora.AppImage': (b'appimage-bytes', 'application/octet-stream'),
+            'kinora.tar.gz': (b'tgz-bytes', 'application/gzip'),
+            'kinora.exe': (b'exe-bytes', 'application/vnd.microsoft.portable-executable'),
+            'kinora.zip': (b'zip-bytes', 'application/zip'),
+        }
+        downloads = {}
+        for name, (payload, _) in artifacts.items():
+            (releases / name).write_bytes(payload)
+            downloads[name] = {'url': 'https://example.test/desktop/releases/' + name, 'sha256': 'a' * 64}
+        (releases / 'latest.json').write_text(json.dumps({'version': '1.0.3', 'platforms': {}, 'downloads': downloads}))
+        with Server(('127.0.0.1', 0), Handler) as server:
+            server.store = self.store
+            server.web = self.root
+            server.auth = auth
+            server.secure = True
+            server.storage = Mock()
+            server.monitor = Mock()
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                with patch.dict(os.environ, {'MOTIONFARM_DESKTOP_RELEASES': str(releases)}):
+                    for name, (payload, expected_mime) in artifacts.items():
+                        with urllib.request.urlopen(base + '/desktop/releases/' + name, timeout=4) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.read(), payload)
+                            self.assertEqual(resp.headers['Content-Type'], expected_mime, name)
+                            self.assertEqual(resp.headers['X-Content-Type-Options'], 'nosniff')
+                            self.assertEqual(resp.headers['X-Frame-Options'], 'DENY')
+                            self.assertEqual(resp.headers['Referrer-Policy'], 'no-referrer')
+                            self.assertIn("frame-ancestors 'none'", resp.headers['Content-Security-Policy'])
+                            self.assertIn('max-age=31536000', resp.headers['Strict-Transport-Security'])
+                    range_req = urllib.request.Request(base + '/desktop/releases/kinora.dmg', headers={'Range': 'bytes=0-2'})
+                    with urllib.request.urlopen(range_req, timeout=4) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.read(), b'dmg')
+                        self.assertEqual(resp.headers['Content-Type'], 'application/x-apple-diskimage')
+                        self.assertEqual(resp.headers['X-Frame-Options'], 'DENY')
+                # Malformed sibling cookies must not drop a valid mf_session (#19.14).
+                for cookie_hdr in (
+                    f'bad[cookie]=1; foo:bar=2; mf_session={token}; tail=ok',
+                    f'bad[x]=1; mf_session="{token}"',
+                    f'mf_session=; mf_session={token}',
+                ):
+                    req = urllib.request.Request(base + '/api/auth/me', headers={'Cookie': cookie_hdr})
+                    with urllib.request.urlopen(req, timeout=4) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(json.load(resp)['user']['username'], 'alice')
+                bad_req = urllib.request.Request(base + '/api/auth/me', headers={'Cookie': f'other_mf_session={token}'})
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(bad_req, timeout=4)
+                self.assertEqual(err.exception.code, 401)
+            finally:
+                server.shutdown(); thread.join(timeout=3)
 
 
 if __name__=='__main__': unittest.main()

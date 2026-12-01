@@ -14,6 +14,17 @@ from inference_metadata import (cache_profile, digest, file_identity, metadata_p
                                 read_metadata, write_json)
 
 
+def _compact_feature_meta(feature_meta, *profiles):
+    if not isinstance(feature_meta, dict):
+        return {}
+    compact = dict(feature_meta)
+    cached = compact.get('cache_profile')
+    if cached is not None and any(cached == p for p in profiles):
+        compact.pop('cache_profile', None)
+        compact['cache_profile_sha256'] = digest(cached)
+    return compact
+
+
 def run_batch(args, state=None):
     state = {} if state is None else state
     started = time.monotonic()
@@ -122,13 +133,9 @@ def run_batch(args, state=None):
             continue
         if scene is None:
             if 'joints' not in state:
-                rig = ROOT / 'third_party/HY-Motion-1.0/scripts/gradio/static/assets/dump_wooden'
-                state['joints'] = np.fromfile(rig / 'j_template.bin', dtype=np.float32).reshape(-1, 3)
+                from g2h.human_rig import load
+                state['joints'], state['parents'] = load()
                 state['target_offsets'] = target_tpose_offsets(state['joints'])
-                state['parents'] = np.fromfile(rig / 'kintree.bin', dtype=np.int32)
-                if len(state['parents']) != 52:
-                    raise ValueError('Unexpected farm compatibility rig')
-                state['parents'][0] = -1
             rest, parents = state['joints'], state['parents']
         else:
             from g2h.human_rig import load
@@ -300,7 +307,7 @@ def run_batch(args, state=None):
             'generator_name': KIMODO_MODEL, 'generation_profile_sha256': identity,
             'generation_profile': profile, 'effective_seed': seed,
             'generator_checkpoint': file_identity(paths['checkpoint'] / 'model.safetensors'),
-            'feature': read_metadata(job['features']), 'conversion': conversion,
+            'feature': _compact_feature_meta(read_metadata(job['features']), profile), 'conversion': conversion,
             'edit_request_sha256': digest(job['edit']) if 'edit' in job else None,
             'editing': edit_report, 'sequence': sequence_report,
             'scene_request_sha256': scene_digest, 'scene': scene_report,

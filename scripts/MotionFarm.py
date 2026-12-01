@@ -17,6 +17,13 @@ import uuid
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
+
+
+def _python_command(*arguments):
+    wrapper = PROJECT / "commands/python_on_jfc.sh"
+    if wrapper.is_file():
+        return ["bash", str(wrapper), *arguments]
+    return [sys.executable, *arguments]
 from g2h.collection_store import connect, task_id
 from g2h.generation_backend import current_recipe, manifest_recipe, validate_spec, KIMODO_MODEL, KIMODO_MAX_SECONDS
 from g2h.api_errors import NoRedirect, TemporaryAPIError, http_failure
@@ -319,18 +326,19 @@ def enqueue_manifest(root, manifest, seeds):
         queue = root / "topics" / topic
         db = connect(queue)
         try:
-            before = db.total_changes
+            added = 0
             with db:
                 for _, identity, spec in (j for j in jobs if j[0] == topic):
-                    db.execute("INSERT OR IGNORE INTO tasks(id,spec) VALUES (?,?)",
-                               (identity, json.dumps(spec, ensure_ascii=False)))
-            counts[topic] = db.total_changes - before
+                    added += db.execute("INSERT OR IGNORE INTO tasks(id,spec) VALUES (?,?)",
+                                        (identity, json.dumps(spec, ensure_ascii=False))).rowcount
+            counts[topic] = added
         finally:
             db.close()
     print(json.dumps({"enqueued": counts, "requested": len(jobs)}, ensure_ascii=False), flush=True)
 
 
 def status(root, topics):
+    root = Path(root).resolve()
     output = {}
     for topic in topics:
         path = root / "topics" / topic["id"] / "index.sqlite3"
@@ -356,10 +364,10 @@ def run_collectors(args, topics):
             queue = args.root / "topics" / topic["id"]
             if not (queue / "index.sqlite3").exists():
                 continue
-            command = ["bash", str(PROJECT / "python3"),
-                       str(PROJECT / "scripts/motion_collector.py"), "--root", str(queue),
-                       "run", "--batch-size", str(args.batch_size),
-                       "--stage-timeout", str(args.stage_timeout)]
+            command = _python_command(
+                str(PROJECT / "scripts/motion_collector.py"), "--root", str(queue),
+                "run", "--batch-size", str(args.batch_size),
+                "--stage-timeout", str(args.stage_timeout))
             print("Collecting topic: " + topic["id"], flush=True)
             subprocess.run(command, check=True)
 

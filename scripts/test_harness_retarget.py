@@ -53,6 +53,7 @@ class FakeRetarget:
         self.rows[key] = {
             'id': key, 'owner': user['username'], 'motion_id': value['motion_id'],
             'robot': value['robot'], 'status': 'done' if cached else 'queued',
+            'export_verified': bool(cached),
             'execution': json.dumps(cached['execution'] if cached else {'parameters': value.get('parameters', {})}),
             'requested_execution': json.dumps({'parameters': value.get('parameters', {})}),
             'reused_from': cached['id'] if cached else '',
@@ -165,7 +166,7 @@ class HarnessRetargetTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'MOTIONFARM_HARNESS_ENABLE_RETARGET': '1'}):
             result = self.tool.execute(self.context, self.args, 'op_1')
         key = result['handle']['job_id']
-        FakeRetarget.rows[key].update(status='done', result_version={'sha256': 'actual'})
+        FakeRetarget.rows[key].update(status='done', export_verified=True, result_version={'sha256': 'actual'})
         submitted, imports = len(FakeRetarget.calls), len(FakeImports.calls)
         with mock.patch.dict(os.environ, {'MOTIONFARM_HARNESS_ENABLE_RETARGET': '0'}):
             done = self.tool.reconcile(self.context, self.args, 'op_1', result['handle'])
@@ -229,6 +230,30 @@ class HarnessRetargetTests(unittest.TestCase):
             self.assertEqual(refusal['result']['code'], 'retarget_preflight_rejected')
         self.assertEqual(FakeImports.calls, [])
         self.assertEqual(FakeRetarget.calls, [])
+
+    def test_unverified_or_corrupt_done_job_settles_as_failed_without_artifacts(self):
+        with mock.patch.dict(os.environ, {'MOTIONFARM_HARNESS_ENABLE_RETARGET': '1'}):
+            result = self.tool.execute(self.context, self.args, 'op_softfail')
+        key = result['handle']['job_id']
+        cases = (
+            {'status': 'done', 'export_verified': False, 'export_reason': '自碰撞净空未通过'},
+            {'status': 'done', 'export_verified': True, 'result_corrupt': True, 'export_reason': '完整性校验失败'},
+            {'status': 'done', 'export_verified': True, 'result_missing': True, 'export_reason': '结果文件缺失'},
+            {'status': 'done', 'export_verified': True, 'source_quarantined': True, 'export_reason': '源动作已隔离'},
+            {'status': 'done', 'export_verified': True, 'source_removed': True, 'export_reason': '源动作已移入回收站'},
+        )
+        for updates in cases:
+            with self.subTest(updates=updates):
+                base = copy.deepcopy(FakeRetarget.rows[key])
+                for flag in ('result_corrupt', 'result_missing', 'source_quarantined', 'source_removed'):
+                    base.pop(flag, None)
+                base.update(updates)
+                FakeRetarget.rows[key] = base
+                settled = self.tool.reconcile(self.context, self.args, 'op_softfail', result['handle'])
+                self.assertEqual(settled['state'], 'failed')
+                self.assertEqual(settled['result']['code'], 'retarget_unverified')
+                self.assertIs(settled['result']['export_verified'], False)
+                self.assertNotIn('artifacts', settled['result'])
 
 
 if __name__ == '__main__':

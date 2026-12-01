@@ -132,6 +132,90 @@ class FarmTests(unittest.TestCase):
             self.assertNotIn("text_zh", spec["farm"])
             self.assertEqual(spec["text"], item["text"])
 
+    def test_enqueue_manifest_counts_exact_rows_with_stats_trigger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "farm"
+            manifest = Path(tmp) / "manifest.json"
+            farm.save_json(manifest, {"schema_version": 1, "prompts": [self.item()]})
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                farm.enqueue_manifest(root, manifest, [42, 43])
+            self.assertEqual(json.loads(buf.getvalue()), {"enqueued": {"walking": 2}, "requested": 2})
+
+            with sqlite3.connect(root / "topics/walking/index.sqlite3") as db:
+                trig = db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='task_count_insert'").fetchone()
+                self.assertIsNotNone(trig)
+                self.assertEqual(db.execute("SELECT total FROM task_state_counts WHERE state='pending'").fetchone()[0], 2)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                farm.enqueue_manifest(root, manifest, [42, 43, 44])
+            self.assertEqual(json.loads(buf.getvalue()), {"enqueued": {"walking": 1}, "requested": 3})
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                farm.enqueue_manifest(root, manifest, [42, 43, 44])
+            self.assertEqual(json.loads(buf.getvalue()), {"enqueued": {"walking": 0}, "requested": 3})
+
+    def test_status_accepts_relative_root(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "farm"
+            manifest = Path(tmp) / "manifest.json"
+            farm.save_json(manifest, {"schema_version": 1, "prompts": [self.item()]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                farm.enqueue_manifest(root, manifest, [42])
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    farm.status(Path("farm"), [{"id": "walking"}])
+                data = json.loads(buf.getvalue())
+                self.assertEqual(data["walking"]["tasks"], {"pending": 1})
+            finally:
+                os.chdir(old_cwd)
+
+    def test_run_collectors_launcher_resolves_existing_python_or_wrapper(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        cmd = farm._python_command("scripts/motion_collector.py")
+        self.assertNotIn(str(farm.PROJECT / "python3"), cmd)
+        if cmd[0] == "bash":
+            self.assertTrue(Path(cmd[1]).is_file())
+        else:
+            self.assertEqual(cmd[0], sys.executable)
+            self.assertTrue(Path(cmd[0]).is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "farm"
+            fake_proj = Path(tmp) / "proj"
+            fake_proj.mkdir()
+            manifest = Path(tmp) / "manifest.json"
+            farm.save_json(manifest, {"schema_version": 1, "prompts": [self.item()]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                farm.enqueue_manifest(root, manifest, [42])
+            args = SimpleNamespace(root=root, batch_size=2, stage_timeout=60)
+            with patch.object(farm, "PROJECT", fake_proj), \
+                    patch("MotionFarm.subprocess.run") as run_mock, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                farm.run_collectors(args, [{"id": "walking"}])
+                called = run_mock.call_args.args[0]
+                self.assertEqual(called[0], sys.executable)
+                self.assertEqual(called[1], str(fake_proj / "scripts/motion_collector.py"))
+            wrapper = fake_proj / "commands/python_on_jfc.sh"
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text("#!/usr/bin/env bash\nexec python3 \"$@\"\n")
+            with patch.object(farm, "PROJECT", fake_proj), \
+                    patch("MotionFarm.subprocess.run") as run_mock, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                farm.run_collectors(args, [{"id": "walking"}])
+                called = run_mock.call_args.args[0]
+                self.assertEqual(called[:2], ["bash", str(wrapper)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,8 +60,13 @@ class Acceptance:
         self.folder = self.root / 'review'
         self.folder.mkdir(parents=True, exist_ok=True)
         self.path = self.folder / 'acceptance.sqlite3'
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        os.chmod(self.path, 0o600)
         self.lock = threading.RLock()
         self.prices = prices
         self.price_error = None

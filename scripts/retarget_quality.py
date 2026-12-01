@@ -6,7 +6,7 @@ PAIR_VERSION='selected-surfaces-v1'
 
 
 def retarget_requires_dynamics():
-    return os.environ.get('KINORA_RETARGET_REQUIRE_DYNAMICS', '0') != '0'
+    return os.environ.get('KINORA_RETARGET_REQUIRE_DYNAMICS') != '0'
 
 
 def retarget_export_verified(quality):

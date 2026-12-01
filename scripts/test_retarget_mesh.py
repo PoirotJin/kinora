@@ -104,13 +104,13 @@ class MeshTests(unittest.TestCase):
         mesh = '/api/retarget/mesh-data'
         try:
             with patch('review_retarget.PROJECT', project):
-                expect_unavailable(model, 'Humanoid')
-                expect_unavailable(preview, 'Humanoid')
-                (robots / 'unitree_g1.json').write_text(json.dumps({'version': 'test-version', 'geoms': [{}]}))
-                expect_unavailable(mesh, 'Humanoid')
+                expect_unavailable(model, 'Unitree G1')
+                expect_unavailable(preview, 'Unitree G1')
+                (robots / 'unitree_g1_23dof.json').write_text(json.dumps({'version': 'test-version', 'geoms': [{}]}))
+                expect_unavailable(mesh, 'Unitree G1')
                 expect_unavailable(preview, '预览转换服务')
 
-                (robots / 'unitree_g1.bin').write_bytes(b'compiled mesh')
+                (robots / 'unitree_g1_23dof.bin').write_bytes(b'compiled mesh')
                 from hashlib import sha256
                 digest = sha256(result).hexdigest()[:16]
                 cache = folder / f'mesh-test-version-{digest}.json'
@@ -132,7 +132,7 @@ class MeshTests(unittest.TestCase):
                 with patch('review_retarget.subprocess.run') as converter:
                     expect_unavailable(preview, '生成的机器人预览无法读取')
                     converter.assert_called_once()
-                (robots / 'unitree_g1.json').write_text('{"version":null,"geoms":[]}')
+                (robots / 'unitree_g1_23dof.json').write_text('{"version":null,"geoms":[]}')
                 expect_unavailable(preview, '预览资源损坏')
         finally:
             server.shutdown()

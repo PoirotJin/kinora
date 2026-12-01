@@ -60,13 +60,36 @@ class HarnessService:
     def tasks(self, user, query=None):
         query = query or {}
         limit = query.get('limit', ['50'])
-        limit = int(limit[0] if isinstance(limit, list) else limit)
+        if isinstance(limit, list):
+            if len(limit) != 1:
+                raise ValueError('每页任务数必须在 1–100 之间')
+            limit = limit[0]
+        limit = int(limit)
         if not 1 <= limit <= 100:
             raise ValueError('每页任务数必须在 1–100 之间')
         grouped = query.get('grouped', ['0'])
-        if grouped not in (['0'], ['1']):
+        if isinstance(grouped, list):
+            if grouped not in (['0'], ['1']):
+                raise ValueError('无效的任务分组筛选')
+            grouped_flag = grouped == ['1']
+        elif grouped in ('0', '1'):
+            grouped_flag = grouped == '1'
+        else:
             raise ValueError('无效的任务分组筛选')
-        return {'items': self.store.list_tasks(self.owner(user), limit=limit, grouped=grouped == ['1'])}
+        raw_after = query.get('after')
+        after = None
+        if raw_after is not None:
+            if isinstance(raw_after, list):
+                if len(raw_after) != 1:
+                    raise ValueError('无效的任务分页游标')
+                raw_after = raw_after[0]
+            if not isinstance(raw_after, str) or (raw_after and not re.fullmatch('[A-Za-z0-9_-]{1,100}', raw_after)):
+                raise ValueError('无效的任务分页游标')
+            after = raw_after or None
+        items, next_after = self.store.list_tasks(
+            self.owner(user), limit=limit, grouped=grouped_flag, after=after, include_cursor=True,
+        )
+        return {'items': items, 'next_after': next_after}
 
     def _source(self, user, motion_id):
         """Import only a source already authorized by the existing library."""
@@ -77,10 +100,24 @@ class HarnessService:
             return self.assets.get(owner, motion_id)
         if self.legacy is None:
             raise ValueError('动作不存在或当前不可访问')
-        from gadget_library import source_npz
-        from gadget_imports import validate_npz
-        raw = source_npz(self.legacy, motion_id, user)
-        arrays = validate_npz(raw)
+        if hasattr(self.legacy, 'catalog'):
+            import numpy as np
+            from gadget_library import detail, read_motion
+            from g2h.motion_assets import REQUIRED, validate_motion
+            if motion_id.startswith('mimp'):
+                from gadget_imports import Imports
+                motion = Imports(self.root).read(motion_id, owner)['motion']
+            else:
+                detail(self.legacy, motion_id, user)
+                with closing(self.legacy.catalog()) as db:
+                    motion = read_motion(db, self.root, motion_id)['motion']
+            embedded = {'parents', 'rest_joints', 'scene_spec_json', 'root_origin'} & motion.keys()
+            arrays = validate_motion({k: np.asarray(motion[k]) for k in sorted(REQUIRED | embedded)})
+        else:
+            from gadget_library import source_npz
+            from gadget_imports import validate_npz
+            raw = source_npz(self.legacy, motion_id, user)
+            arrays = validate_npz(raw)
         return self.assets.register(owner, arrays, description='来自动作库 ' + motion_id,
                                     request_id='library:' + motion_id)
 
@@ -90,7 +127,7 @@ class HarnessService:
             detail=self.store.get_task(owner,task['id'])
             for c in detail['candidates']:
                 items.append(dict(motion_id=c['motion_id'],task_id=task['id'],label=task['goal'],
-                    status=c['status'],accepted=(detail.get('status')=='accepted'
+                    status=c['status'],accepted=(c['status']=='accepted' and detail.get('status')=='accepted'
                         and detail.get('current_motion_id')==c['motion_id']),created=c['created']))
         return {'items':sorted(items,key=lambda c:c['created'],reverse=True),'scope':'最近 100 个编辑与拼接任务'}
 
@@ -177,12 +214,14 @@ class HarnessService:
         owner = self.owner(user)
         group = self.store.scene_group(owner, task_id)
         pair = self.store.scene_partner(owner, task_id)
-        related = group['tasks'] if group else [pair['second_task']] if pair else []
+        related = group['tasks'] if group else [pair['first_task'], pair['second_task']] if pair else []
         cancelled = self.store.cancel_task(
             owner, task_id, related=related,
             cancel_scene_jobs=lambda operation_ids: self._cancel_scene_jobs(owner, operation_ids),
         )
-        MotionEdits(self.root).cancel_task(owner, task_id)
+        edits = MotionEdits(self.root)
+        for tid in dict.fromkeys((task_id, *related)):
+            edits.cancel_task(owner, tid)
         if group or pair:
             return self.scene_status(user, task_id)
         return cancelled
@@ -486,11 +525,12 @@ class HarnessService:
         register_retarget_tool(registry, self, user)
         return registry
 
-    def advance(self, user, task_id):
+    def advance(self, user, task_id, *, takeover=False):
         self._task(user, task_id)
         driver = self.driver or OpenAICompatibleDriver.from_env()
         identity = getattr(driver, 'identity', 'server:' + driver.__class__.__name__)
-        return Harness(self.store, self._registry(user), driver, driver_id=identity).advance(self.owner(user), task_id)
+        return Harness(self.store, self._registry(user), driver, driver_id=identity).advance(
+            self.owner(user), task_id, takeover=takeover)
 
     @staticmethod
     def _encode_decision(action):
@@ -503,7 +543,7 @@ class HarnessService:
             raise ValueError('外部决策过大')
         return encoded, args if has_scene else None
 
-    def execute(self, user, task_id, action, decision_id, *, recover_unsubmitted=False):
+    def execute(self, user, task_id, action, decision_id, *, recover_unsubmitted=False, takeover=False):
         """A user's existing local agent may supply one bounded decision."""
         self._task(user, task_id)
         if not isinstance(decision_id, str) or not re.fullmatch('[A-Za-z0-9_-]{8,80}', decision_id):
@@ -553,7 +593,7 @@ class HarnessService:
         driver = ExternalDecision()
         try:
             result = Harness(self.store, self._registry(user), driver, driver_id='external-local').advance(
-                owner, task_id, before_first_operation=recover_unsubmitted)
+                owner, task_id, before_first_operation=recover_unsubmitted, takeover=takeover)
         except Exception as error:
             if recover_unsubmitted and isinstance(error, RunBusy):
                 return receipt(self.detail(user, task_id), 'uncertain')
@@ -574,7 +614,7 @@ class HarnessService:
         if not self._base(task) or not task.get('selection'):
             raise ValueError('请先保存包含原动作和选区的任务')
         args = {k:v for k,v in value.items() if k != 'request_id'}
-        return self.execute(user, task_id, {'kind':'tool','tool':'edit_motion','arguments':args}, value['request_id'])
+        return self.execute(user, task_id, {'kind':'tool','tool':'edit_motion','arguments':args}, value['request_id'], takeover=True)
 
     def _check_personal_scene_objects(self, user, objects, contacts=()):
         assets = [obj for obj in objects if isinstance(obj, dict) and 'asset_version' in obj]
@@ -733,7 +773,7 @@ class HarnessService:
         owner = self.owner(user)
         pair = self.store.scene_partner(owner, task_id)
         if pair:
-            second = self._scene_actor_status(user, pair['second_task'])
+            second = self._scene_actor_status(user, pair['partner_task'])
             first['pair'] = dict(kind=pair['kind'], task_id=second['id'], status=second['status'],
                                  candidates=second['candidates'], operations=second['operations'])
         grp = self.store.scene_group(owner, task_id)
@@ -753,7 +793,7 @@ class HarnessService:
                     'operations': t['operations'],
                 })
             first['actors_group'] = group_items
-            if (grp['has_submission'] and first['status'] != 'cancelled'
+            if (grp['has_submission'] and all(actor['status'] != 'cancelled' for actor in group_items)
                     and any(actor['status'] == 'ready' and not actor['operations'] for actor in group_items)):
                 first['scene_resume_available'] = True
         return first
@@ -854,7 +894,7 @@ class HarnessService:
         if not pair:
             raise ValueError('双人场景不存在')
         clips, plans = [], []
-        for tid in (task_id,pair['second_task']):
+        for tid in (pair['first_task'], pair['second_task']):
             task = self._task(user,tid)
             op = next((o for o in task['operations'] if o['tool']=='generate_motion'),None)
             candidate = next((c for c in task['candidates'] if op and c['operation_id']==op['id']
@@ -998,12 +1038,16 @@ class HarnessService:
             return {'motion_id':meta['motion_id'],'joints':world.tolist(),'parents':parents.tolist(),
                     'names':names,'fps':30,'frames':len(world),'duration_s':len(world)/30,
                     'coordinates':'Y up, metres','preview_backend':backend,'scene':scene}
-        rig = self.root / 'third_party/HY-Motion-1.0/retargeting/smplh'
-        # Skeleton data is a separate installed asset, never fabricated.
-        if self.legacy is not None:
-            cache = getattr(self.legacy, 'preview_cache', None)
-            if cache is not None:
-                rig = cache.assets
+        cache = getattr(self.legacy, 'preview_cache', None) if self.legacy is not None else None
+        if cache is not None:
+            rig = Path(cache.assets)
+        else:
+            legacy_rig = self.root / 'third_party/HY-Motion-1.0/retargeting/smplh'
+            if (legacy_rig / 'kintree.bin').is_file() and (legacy_rig / 'j_template.bin').is_file():
+                rig = legacy_rig
+            else:
+                from g2h.human_rig import ASSETS
+                rig = ASSETS
         parents = np.fromfile(rig / 'kintree.bin', dtype=np.int32)
         template = np.fromfile(rig / 'j_template.bin', dtype=np.float32).reshape(-1, 3)
         names = json.loads((rig / 'joint_names.json').read_text())

@@ -153,10 +153,10 @@ def object_centers(obj, frames):
 
     track = obj.get('trajectory')
     if not track:
-        return np.broadcast_to(obj['center_m'], (frames, 3))
+        return np.broadcast_to(np.asarray(obj['center_m'], dtype=np.float64), (frames, 3))
     times = [point['frame'] for point in track]
     return np.column_stack([np.interp(np.arange(frames), times, axis)
-                            for axis in np.asarray([point['center_m'] for point in track]).T])
+                            for axis in np.asarray([point['center_m'] for point in track], dtype=np.float64).T]).astype(np.float64, copy=False)
 
 
 def check(scene, frames):

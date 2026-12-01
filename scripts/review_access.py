@@ -12,7 +12,7 @@ class Removed(ValueError):pass
 
 def active_account(root, username):
     """Read current authority at a work boundary; unavailable authority fails closed."""
-    path=Path(root)/'review/accounts.sqlite3'
+    path=(Path(root)/'review/accounts.sqlite3').resolve()
     if not username or not path.is_file():
         raise PermissionError('账户不存在或账户数据库暂不可用')
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
@@ -64,7 +64,6 @@ def allowed(user,path,write):
     if re.fullmatch(r'/api/harness/tasks/[A-Za-z0-9_-]{1,96}',path):return not write
     if re.fullmatch(r'/api/harness/tasks/[A-Za-z0-9_-]{1,96}/(feedback|advance|cancel|accept|import-patch|repair|repair-status|scene-status|scene-resume)',path):return write
     if re.fullmatch(r'/api/harness/motions/[A-Za-z0-9_-]{1,96}/(?:preview|download)',path):return not write
-    if path in ('/api/storage','/api/storage/download','/api/storage/archive'):return not write
     if re.fullmatch('/api/motions/m[0-9a-z]{8,}/review',path):return write
     if re.fullmatch('/api/motions/m[0-9a-z]{8,}/remove',path):return write
     if re.fullmatch('/api/motions/m[0-9a-z]{8,}/presence',path):return True
@@ -89,7 +88,7 @@ def allowed(user,path,write):
     if path=='/api/custom/cancel':return write
     if path=='/api/custom/results':return not write
     if not write and path in ('/api/topics','/api/motions'):return True
-    return not write and bool(re.fullmatch(r'/api/motions/m[0-9a-z]{8,}(/preview(?:\.bin)?|/thumbnail)?',path))
+    return not write and bool(re.fullmatch(r'/api/motions/(?:m[0-9a-z]{8,}|ma_[0-9a-f]{32})(/preview(?:\.bin)?|/thumbnail)?',path))
 
 
 def private_file(path):
@@ -115,7 +114,7 @@ def setup(db):
 
 
 def hidden(root,ids):
-    path=root/'review/reviews.sqlite3'
+    path=(Path(root)/'review/reviews.sqlite3').resolve()
     if not ids or not path.exists():return set()
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='removed'").fetchone():return set()
@@ -151,7 +150,7 @@ def require_motion_access(store,mid,user):
 
 
 def owners_map(root,ids):
-    path=root/'review/reviews.sqlite3'
+    path=(Path(root)/'review/reviews.sqlite3').resolve()
     if not ids or not path.exists():return {}
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='motion_owners'").fetchone():return {}
@@ -175,6 +174,7 @@ def claim_owners(root,ids,username,request_id='',source='custom'):
 
 
 def backfill_custom_owners(root):
+    root=Path(root).resolve()
     jobs=root/'review/custom/jobs.sqlite3'
     catalog=root/'prompts.sqlite3'
     if not jobs.exists() or not catalog.exists():return

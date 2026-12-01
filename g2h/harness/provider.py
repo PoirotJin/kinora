@@ -85,8 +85,8 @@ class OpenAICompatibleDriver:
         if len(raw) > 1048576:
             raise HarnessError('Oversized model response')
         data = json.loads(raw)
-        calls = data['choices'][0]['message'].get('tool_calls', [])
-        if len(calls) != 1:
+        calls = data['choices'][0]['message'].get('tool_calls') or []
+        if not isinstance(calls, list) or len(calls) != 1:
             raise HarnessError('Model must choose exactly one tool')
         function = calls[0]['function']; name = function['name']
         args = json.loads(function['arguments'])

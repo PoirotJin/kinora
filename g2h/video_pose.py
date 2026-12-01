@@ -144,11 +144,33 @@ def scene_conditions(arrays, reliability, shots, first, end):
                     break
                 anchors.add(i)
     sorted_anchors = sorted(anchors)
+    max_anchors = 31 if frames < duration * 30 else 32
+    if len(sorted_anchors) > max_anchors:
+        interior = sorted_anchors[1:-1]
+        keep = max_anchors - 2
+        if keep <= 0:
+            pick = []
+        elif keep == 1:
+            pick = [interior[len(interior) // 2]]
+        else:
+            pick = [interior[round(k * (len(interior) - 1) / (keep - 1))] for k in range(keep)]
+        sorted_anchors = [sorted_anchors[0], *pick, sorted_anchors[-1]]
+    seg_roots = roots.copy()
+    anchor_xz = seg_roots[sorted_anchors][:, [0, 2]]
+    if float(np.max(np.abs(anchor_xz))) > 99.0:
+        origin_xz = 0.5 * (anchor_xz.min(axis=0) + anchor_xz.max(axis=0))
+        seg_roots[:, 0] = np.clip(seg_roots[:, 0] - origin_xz[0], -99.5, 99.5)
+        seg_roots[:, 2] = np.clip(seg_roots[:, 2] - origin_xz[1], -99.5, 99.5)
+    anchor_y = seg_roots[sorted_anchors, 1]
+    if float(np.max(np.abs(anchor_y))) > 99.0:
+        origin_y = 0.5 * (float(anchor_y.min()) + float(anchor_y.max()))
+        seg_roots[:, 1] = np.clip(seg_roots[:, 1] - origin_y, -99.5, 99.5)
+
     chunks = []
     cur = []
     for i in sorted_anchors:
         cand = cur + [i]
-        span = roots[cand].max(axis=0) - roots[cand].min(axis=0)
+        span = seg_roots[cand].max(axis=0) - seg_roots[cand].min(axis=0)
         if cur and float(span.max()) > 9.0:
             chunks.append(cur)
             cur = [i]
@@ -159,10 +181,14 @@ def scene_conditions(arrays, reliability, shots, first, end):
 
     chunk_refs = []
     for chunk in chunks:
-        cmin, cmax = roots[chunk].min(axis=0), roots[chunk].max(axis=0)
+        cmin, cmax = seg_roots[chunk].min(axis=0), seg_roots[chunk].max(axis=0)
         mid = (cmin + cmax) * .5
-        ref_y = -1. if (-5.5 <= float(cmin[1]) and float(cmax[1]) <= 3.5) else round(float(mid[1]), 5)
-        chunk_refs.append([round(float(mid[0]), 5), ref_y, round(float(mid[2]), 5)])
+        ref_y = -1. if (-5.5 <= float(cmin[1]) and float(cmax[1]) <= 3.5) else float(np.clip(round(float(mid[1]), 5), -99.5, 99.5))
+        chunk_refs.append([
+            float(np.clip(round(float(mid[0]), 5), -99.5, 99.5)),
+            ref_y,
+            float(np.clip(round(float(mid[2]), 5), -99.5, 99.5)),
+        ])
 
     reference = chunk_refs[0]
     obj = dict(id='video-reference', center_m=reference, size_m=[.01]*3, heading_deg=0)
@@ -181,11 +207,12 @@ def scene_conditions(arrays, reliability, shots, first, end):
         for i in chunk:
             rot = Rotation.from_rotvec(pose[i,0]).as_matrix()
             yaw = float(np.rad2deg(np.arctan2(rot[0,2],rot[2,2])))
-            offset = roots[i] - ref_arr
+            offset = np.round(seg_roots[i] - ref_arr, 5)
             if i - first > 0:
-                offset = np.clip(np.round(offset, 5), -5.0, 5.0)
+                offset = np.clip(offset, -5.0, 5.0)
             else:
-                offset = np.round(offset, 5)
+                offset[1] = float(np.clip(offset[1], -5.0, 5.0))
+                offset[[0, 2]] = np.clip(offset[[0, 2]], -300.0, 300.0)
             pelvis = offset.tolist()
             body = pose[i,1:22].copy()
             # Redistribute residual root tilt to the three root children. The scene
@@ -194,7 +221,8 @@ def scene_conditions(arrays, reliability, shots, first, end):
             body[:3] = (tilt*Rotation.from_rotvec(body[:3])).as_rotvec()
             keys.append(dict(frame=i-first,object_id='video-reference',pelvis_offset_m=pelvis,
                              heading_deg=yaw,body_rotvecs=body.round(5).tolist()))
-            route.append(dict(frame=i-first,xz_m=roots[i,[0,2]].round(5).tolist(),heading_deg=yaw))
+            xz_pt = np.clip(seg_roots[i,[0,2]].round(5), -100.0, 100.0).tolist()
+            route.append(dict(frame=i-first,xz_m=xz_pt,heading_deg=yaw))
     if frames<duration*30:
         keys.append(dict(keys[-1],frame=duration*30-1))
         route.append(dict(route[-1],frame=duration*30-1))

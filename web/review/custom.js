@@ -2,6 +2,8 @@
 const customState={busy:false,submitting:false,key:null,signature:null,resultId:null,items:[],after:null,resultBusy:false,resultEpoch:0,refreshEpoch:0,history:false,jobsAfter:null,focusId:null};
 const customLabels={queued:'等待文本转换',preparing:'转换英文提示词',ready:'等待 GPU',running:'生成中',completed:'已完成',failed:'失败',cancelled:'已停止'};
 function resetCustom(){customState.refreshEpoch++;customState.resultEpoch++;customState.focusId=null;customState.busy=false;customState.submitting=false;customState.resultBusy=false;customState.history=false;customState.jobsAfter=null;$('custom-submit').disabled=false;$('custom-history').textContent='全部历史';$('custom-history').disabled=false;$('custom-jobs-more').disabled=false;$('custom-jobs-more').hidden=true;customState.key=null;customState.signature=null;customState.retryParent=null;customState.retryMode=null;customState.resultId=null;customState.items=[];customState.after=null;}
+const clearCustomRetry=()=>{customState.retryParent=null;customState.retryMode=null;};
+for(const ev of ['input','change','reset'])$('custom-form').addEventListener?.(ev,clearCustomRetry);
 $('custom-form').onsubmit=async event=>{
  event.preventDefault();if(customState.submitting)return;const session=state.session;
  const selected=$('custom-rewrite-model').value;
@@ -10,8 +12,8 @@ $('custom-form').onsubmit=async event=>{
  const signature=JSON.stringify(value);
  if(customState.signature!==signature||!customState.key){customState.signature=signature;customState.key=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');}
  value.request_id=customState.key;customState.submitting=true;$('custom-submit').disabled=true;
- try{const accepted=await api('/api/custom',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(10000)});if(session!==state.session)return;$('custom-notice').textContent=' 已提交，已切换实时队列；可关闭网页，任务会在后台执行。';customState.key=null;customState.retryParent=null;customState.retryMode=null;customState.history=false;customState.jobsAfter=null;customState.focusId=accepted.request_id||value.request_id;$('custom-history').textContent='全部历史';await refreshCustom(false,true);}
- catch(error){if(session!==state.session)return;$('custom-notice').textContent=error.message+'；超时后重试相同内容会复用请求编号，避免重复提交。';}
+ try{const accepted=await api('/api/custom',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(10000)});if(session!==state.session)return;$('custom-notice').textContent=' 已提交，已切换实时队列；可关闭网页，任务会在后台执行。';customState.key=null;customState.signature=null;clearCustomRetry();customState.history=false;customState.jobsAfter=null;customState.focusId=accepted.request_id||value.request_id;$('custom-history').textContent='全部历史';await refreshCustom(false,true);}
+ catch(error){if(session!==state.session)return;clearCustomRetry();if(error.status>=400&&error.status<500){customState.key=null;customState.signature=null;}$('custom-notice').textContent=error.message+(error.status>=400&&error.status<500?'':'；超时后重试相同内容会复用请求编号，避免重复提交。');}
  finally{if(session===state.session){customState.submitting=false;$('custom-submit').disabled=false;}}
 };
 async function customResults(id,append=false){
@@ -54,7 +56,7 @@ async function refreshCustom(append=false,manual=false){
    for(const text of [job.description,job.prompt?'英文提示词：'+job.prompt:'',job.message,new Date(job.created*1000).toLocaleString('zh-CN')+' · '+job.owner+' · '+job.duration+' 秒/动作']){if(text){const p=document.createElement('p');p.textContent=text;article.append(p);}}
    const view=document.createElement('button');view.textContent='查看结果';view.onclick=()=>customResults(job.id);article.append(view);
    if(['queued','preparing','ready','running'].includes(job.status)&&!job.cancel){const stop=document.createElement('button');stop.textContent='停止定制任务';stop.onclick=async()=>{stop.disabled=true;try{await api('/api/custom/cancel',{method:'POST',body:JSON.stringify({request_id:job.id})});if(state.session===account)await refreshCustom(false,true);}catch(error){if(state.session===account)notice(error.message,true);}finally{if(state.session===account)stop.disabled=false;}};article.append(stop);}
-   if(['failed','cancelled'].includes(job.status)&&job.done<job.n){const retry=document.createElement('button');retry.textContent='以新任务重试';retry.onclick=()=>{$('custom-description').value=job.description;$('custom-count').value=job.n-job.done;$('custom-duration').value=job.duration;customState.retryParent=job.id;customState.retryMode=job.prompt_mode;$('custom-rewrite-model').value=job.prompt_mode==='exact_english'?'exact_english':(job.rewrite_model||'qwen-default');customState.key=null;$('custom-notice').textContent='已载入失败任务，可修改后提交；保留父任务链接。';};article.append(retry);}
+   if(['failed','cancelled'].includes(job.status)&&job.done<job.n&&job.owner===state.user?.username){const retry=document.createElement('button');retry.textContent='以新任务重试';retry.onclick=()=>{$('custom-description').value=job.description;$('custom-count').value=job.n-job.done;$('custom-duration').value=job.duration;customState.retryParent=job.id;customState.retryMode=job.prompt_mode;$('custom-rewrite-model').value=job.prompt_mode==='exact_english'?'exact_english':(job.rewrite_model||'qwen-default');customState.key=null;customState.signature=null;$('custom-notice').textContent='已载入失败任务；直接提交会保留父任务链接，修改参数后将作为全新任务提交。';};article.append(retry);}
    $('custom-jobs').append(article);
    if(job.id===customState.focusId){article.tabIndex=-1;article.focus({preventScroll:true});article.scrollIntoView?.({block:'nearest'});customState.focusId=null;}
   }

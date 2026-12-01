@@ -179,7 +179,7 @@ def for_record(record, qpos=None, fps=None):
         report['warnings'] = report.get('warnings',[])+['原始描述：'+x for x in source.get('warnings',[])]
         if source['status']=='fail':report['status']='fail'
         elif source['status']=='review' and report['status']!='fail':report['status']='review'
-    if qpos is None and ('scene' in record or 'scene_spec_json' in record.get('motion', {})):
+    if qpos is None and (record.get('scene') is not None or record.get('motion', {}).get('scene_spec_json') is not None):
         if report['status'] == 'fail':
             report['status'] = 'review'
             report['warnings'] = report.get('warnings', []) + list(report.get('reasons', []))

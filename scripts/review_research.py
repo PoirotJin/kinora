@@ -34,7 +34,35 @@ def source_quality(motion,root_offset,record=None):
  checks.update(body['checks']);issue_frames.update(body.get('issue_frames',{}));metrics['body_quality']=body
  return dict(issue_frames=issue_frames,frame_index_base=0,version=VERSION,status='issues' if False in checks.values() else 'incomplete',checks=checks,metrics=metrics,thresholds=dict(ground_m=0,contact_height_m=.04,joint_penetration_m=.03,slide_mps=.35,root_acceleration_mps2=25),scope='Human skeleton proxies in HY Y-up coordinates. Joint centres are not collision surfaces. Screened does not mean robot-safe or human-approved.')
 
+def _managed_asset(store, mid, user):
+    from g2h.motion_assets import MotionAssets, ID_PATTERN
+    from review_access import Forbidden
+    if not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid):
+        raise ValueError('无效动作编号')
+    if not user or not user.get('username'):
+        raise Forbidden('请登录后访问动作')
+    assets = MotionAssets(store.root)
+    try:
+        return assets, assets.get(user['username'], mid)
+    except (KeyError, ValueError) as exc:
+        raise Forbidden('动作不存在或当前不可访问') from exc
+
+
+def _managed_record(assets, item, mid, username):
+    from g2h.motion_assets import load_numeric_npz
+    motion = load_numeric_npz(assets.artifact_path(username, mid))
+    created = item.get('created', item.get('created_at'))
+    created_utc = (datetime.datetime.fromtimestamp(created, datetime.timezone.utc).isoformat()
+                   if isinstance(created, (int, float)) else None)
+    return dict(motion_id=mid, topic='personal', text=item.get('description') or mid,
+                created_utc=created_utc, motion=motion, provenance=item.get('provenance') or {},
+                coordinates='Y up, metres')
+
+
 def record_for(store,mid,user):
+ if isinstance(mid,str) and mid.startswith('ma_'):
+  assets,item=_managed_asset(store,mid,user)
+  return _managed_record(assets,item,mid,user['username'])
  from gadget_library import detail
  detail(store,mid,user)
  if mid.startswith('mimp'):
@@ -44,15 +72,26 @@ def record_for(store,mid,user):
  with closing(store.catalog()) as db:return read_motion(db,store.root,mid)
 
 def report(store,mid,user):
- from gadget_library import detail
- info=detail(store,mid,user)
+ if isinstance(mid,str) and mid.startswith('ma_'):
+  assets,item=_managed_asset(store,mid,user)
+  info=dict(motion_id=mid,topic='personal',text=item.get('description') or mid,state='done',
+            owner=user['username'],storage_tier='managed',review=None,tags=[],
+            duration=item['frames']/item['fps'],source_download_available=True)
+ else:
+  from gadget_library import detail
+  info=detail(store,mid,user)
  with closing(store.reviews()) as db:
   setup(db);row=db.execute('SELECT body FROM quality_reports WHERE motion_id=? AND version=?',(mid,VERSION)).fetchone()
  if row:quality=json.loads(row[0]);record=None
  else:
   record=record_for(store,mid,user)
-  template=np.fromfile(store.assets/'j_template.bin',dtype=np.float32).reshape(-1,3)
-  quality=source_quality(record['motion'],template[0],record)
+  motion=record['motion']
+  if 'scene_spec_json' in motion or 'rest_joints' in motion:
+   from g2h.human_rig import motion_rig
+   root_offset=motion_rig(motion)[0][0]
+  else:
+   root_offset=np.fromfile(store.assets/'j_template.bin',dtype=np.float32).reshape(-1,3)[0]
+  quality=source_quality(motion,root_offset,record)
   with closing(store.reviews()) as db,db:db.execute('INSERT OR REPLACE INTO quality_reports VALUES(?,?,?,?,?)',(mid,VERSION,quality['status'],json.dumps(quality,allow_nan=False),time.time()))
  if record is None:record=record_for(store,mid,user)
  lineage=dict(motion_id=mid,owner=info.get('owner'),request_id=info.get('request_id'),created_utc=record.get('created_utc'),seed=record.get('inference_seed',record.get('seed')),allocation_seed=record.get('seed'),effective_prompt=record.get('text',info.get('text')),generator=record.get('provenance',{}),coordinates=record.get('coordinates'))
@@ -70,7 +109,7 @@ def report(store,mid,user):
    row=db.execute('SELECT description,prompt,prompt_mode,seed,lineage,inference_seed,rewrite_model,rewrite_meta FROM requests WHERE id=? AND owner=?',(request,user['username'])).fetchone()
   if row:lineage.update(original_prompt=json.loads(row[7]).get('original_description') or row[0],effective_prompt=row[1],prompt_mode=row[2],request_seed=row[5] if row[5] is not None else row[3],parent=json.loads(row[4]),rewrite=dict(mode=row[2],performed=row[2]=='translate',model=row[6],metadata=json.loads(row[7])))
  from motion_operations import quality_levels,evidence
- info_for_levels=store.detail(mid) if not mid.startswith('mimp') else info
+ info_for_levels=store.detail(mid) if not mid.startswith(('mimp','ma_')) else info
  return dict(levels=quality_levels(info_for_levels,quality),calibration=evidence(store.root,mid),motion_id=mid,generation_status=info['state'],quality=quality,human_review=info.get('review'),provenance=lineage,reproducibility='A matching seed/parameters provides a replay recipe; exact numerical identity also requires the same checkpoint and runtime.')
 
 def _retarget_evidence_object(text):
@@ -122,4 +161,23 @@ def imported_view(store,mid,user,mode='detail'):
  meta,world,wire=store.preview_cache.get((mid,item['sha256']),mid,load)
  if mode=='binary':return wire
  if mode=='thumbnail':return {**meta,'joints':world[len(world)//2].round(5).tolist()}
+ return {**meta,'joints':world.round(5).tolist()}
+
+
+def managed_view(store,mid,user,mode='detail'):
+ """Owner-only personal managed assets use the same bounded numerical preview cache."""
+ assets,item=_managed_asset(store,mid,user)
+ if mode=='detail':
+  return dict(motion_id=mid,topic='personal',state='done',owner=user['username'],location=True,
+              storage_tier='managed',prompt={'text':item.get('description') or mid},review=None,history=[],
+              history_next_after=None,screening=None,machine_review=None,read_only=True,
+              duration=item['frames']/item['fps'])
+ def load():
+  return _managed_record(assets,item,mid,user['username'])
+ meta,world,wire=store.preview_cache.get((mid,item['sha256']),mid,load)
+ if mode=='binary':return wire
+ if mode=='thumbnail':
+  result={**meta,'joints':world[len(world)//2].round(5).tolist()}
+  result.pop('quality',None)
+  return result
  return {**meta,'joints':world.round(5).tolist()}

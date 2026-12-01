@@ -26,7 +26,7 @@ REPRESENTATION = 'human_smplh_y_up_v1'
 VERSION = 'motion-assets-v1'
 REQUIRED = {'fps', 'native_keypoints3d', 'native_transl', 'smpl_poses'}
 STATIC = {'fps', 'smpl_mocap_framerate', 'smpl_num_frames', 'smpl_betas',
-          'parents', 'rest_joints', 'scene_spec_json'}
+          'parents', 'rest_joints', 'root_origin', 'scene_spec_json'}
 MAX_BYTES = 64 * 1024 * 1024
 MAX_FRAMES = 18000
 ID_PATTERN = re.compile(r'^ma_[0-9a-f]{32}$')
@@ -99,7 +99,8 @@ def validate_motion(arrays):
     poses = checked['smpl_poses'].reshape(frames, 52, 3)
     optional_shapes = {'native_root_rotations_mat': (frames, 3, 3),
                        'native_rot6d': (frames, 52, 6), 'smpl_trans': (frames, 3),
-                       'smpl_Rh': (frames, 3), 'parents': (52,), 'rest_joints': (52, 3)}
+                       'smpl_Rh': (frames, 3), 'parents': (52,), 'rest_joints': (52, 3),
+                       'root_origin': (3,)}
     for key, shape in optional_shapes.items():
         if key in checked and checked[key].shape != shape:
             raise ValueError('Invalid optional field shape: ' + key)

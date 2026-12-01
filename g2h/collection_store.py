@@ -109,21 +109,22 @@ class CollectionStore:
         # Register the new shard before touching its file, enabling crash recovery.
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO shards VALUES (?, 0)", (number,))
-        with self.path(number).open("ab") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
         try:
+            with self.path(number).open("ab") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
             with self.db:
                 self.db.execute("INSERT INTO records VALUES (?, ?, ?, ?, ?)",
                                 (key, number, offset, len(payload), hashlib.sha256(payload).hexdigest()))
                 self.db.execute("UPDATE shards SET bytes=? WHERE number=?", (offset + len(payload), number))
                 self.db.execute("UPDATE tasks SET state='done', error=NULL WHERE id=?", (key,))
         except BaseException:
-            with self.path(number).open("r+b") as f:
-                f.truncate(offset)
-                f.flush()
-                os.fsync(f.fileno())
+            if self.path(number).exists():
+                with self.path(number).open("r+b") as f:
+                    f.truncate(offset)
+                    f.flush()
+                    os.fsync(f.fileno())
             raise
         return True
 

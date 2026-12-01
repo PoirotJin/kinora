@@ -208,4 +208,116 @@ class EditorTests(unittest.TestCase):
   self.assertFalse(r['export_allowed']);self.assertTrue(any(e['kind']=='foot_slide' for e in r['events']))
   q=self.q.copy();q[30:,0]=2;r=analyze(self.model,q,30,validate(self.model,q,self.profile['collision_pairs']),profile=self.profile)
   self.assertFalse(r['export_allowed']);self.assertTrue(any(e['kind']=='root_step' and e['frame']==30 for e in r['events']))
+
+ def test_quarantined_managed_source_is_blocked_in_editor_and_repair(self):
+  from g2h.harness import Store as HarnessStore
+  from g2h.motion_assets import MotionAssets
+  sample = {
+      'fps': np.array(30.0, dtype=np.float32),
+      'native_keypoints3d': np.zeros((30, 52, 3), dtype=np.float32),
+      'native_transl': np.zeros((30, 3), dtype=np.float32),
+      'smpl_poses': np.zeros((30, 156), dtype=np.float32),
+  }
+  asset = MotionAssets(self.root).register('alice', sample, description='Test asset', request_id='req:q1')
+  mid = asset['motion_id']
+  class Store:
+   def detail(self, _mid): return {'location': {'sha256': asset['sha256']}}
+  queue = Retarget(self.root)
+  done_job = '1' * 32
+  failed_job = '2' * 32
+  for jid in (done_job, failed_job):
+   queue.submit(dict(id=jid, motion_id=mid, robot=self.robot['id'], robot_version=self.profile['version'], force_new=True), self.user, Store())
+   folder = queue.folder / jid
+   target = (folder / 'quarantine') if jid == failed_job else folder
+   target.mkdir(parents=True, exist_ok=True)
+   np.savez_compressed(target / 'result.npz', qpos=self.q[:30].astype(np.float32), fps=np.array(30.),
+                       joint_names=np.array(self.profile['joint_names']),
+                       metadata=np.array(json.dumps(dict(robot=self.robot['id'], motion_id=mid, text='Test asset'))))
+   (folder / 'quality.json').write_text(json.dumps(dict(version='robot-quality-v3', export_allowed=False, status='failed', checks={}, events=[])))
+   queue.update(jid, status='failed' if jid == failed_job else 'done', done=30, total=30)
+  # Create an editor session BEFORE quarantine to test post-hoc quarantine enforcement too.
+  session = self.editor.create(self.user, dict(job_id=done_job, request_id='3' * 32))
+  self.assertTrue(session['repair_available'])
+  ledger = HarnessStore(self.root)
+  task_id = ledger.create_task('alice', 'q-check', 'Quarantine test')['id']
+  ledger.register_candidate('alice', task_id, mid, {'quarantined': True})
+  # Both done and failed jobs report source_quarantined=True and block repair/edit.
+  rows = {row['id']: row for row in queue.status(self.user, {'history': ['1']})['items']}
+  self.assertTrue(rows[done_job]['source_quarantined'])
+  self.assertTrue(rows[failed_job]['source_quarantined'])
+  self.assertFalse(rows[done_job]['repair_available'])
+  self.assertFalse(rows[failed_job]['repair_available'])
+  with self.assertRaisesRegex(ValueError, '隔离候选'):
+   queue.repair_download(failed_job, self.user)
+  with self.assertRaisesRegex(ValueError, '隔离候选'):
+   self.editor.create(self.user, dict(job_id=failed_job, request_id='4' * 32))
+  with self.assertRaisesRegex(ValueError, '隔离候选'):
+   self.editor.detail(self.user, session['id'])
+  with self.assertRaisesRegex(ValueError, '隔离候选'):
+   self.editor.load(self.user, session['id'])
+
+ def test_soft_failed_done_job_exposes_repair_and_accepts_import_repair(self):
+  import base64, io
+  from unittest.mock import patch
+  queue = Retarget(self.root)
+  folder = queue.folder / ('b' * 32)
+  report = dict(version='robot-quality-v3', status='failed', export_allowed=False,
+                checks={'surface_collision': False}, events=[], reason='自碰撞净空未通过')
+  (folder / 'quality.json').write_text(json.dumps(report))
+  detail = self.editor.detail(self.user, self.session)
+  self.assertTrue(detail['repair_available'])
+  preview = self.editor.preview(self.user, self.session)
+  self.assertFalse(preview['quality']['export_allowed'])
+  self.assertIs(preview['quality']['checks'].get('surface_collision'), False)
+  draft = queue.repair_download('b' * 32, self.user)
+  with np.load(io.BytesIO(draft), allow_pickle=False) as z:
+   arrays = {k: z[k] for k in z.files}
+  buf = io.BytesIO()
+  np.savez_compressed(buf, **arrays)
+  payload = dict(request_id='7' * 32, parent='original', npz_base64=base64.b64encode(buf.getvalue()).decode())
+  with patch('robot_editor.subprocess.Popen') as popen, patch.object(Editor, 'watch_worker'):
+   popen.return_value.pid = 999999
+   with patch('g2h.capacity.identity', return_value=''):
+    queued = self.editor.import_repair(self.user, self.session, payload)
+  self.assertEqual(len(queued['versions']), 1)
+  self.assertEqual(queued['versions'][0]['status'], 'pending')
+
+ def test_enqueue_uses_retarget_python_when_venv_present(self):
+  from unittest.mock import patch
+  fake_project = self.root / 'proj'
+  venv_py = fake_project / '.retarget-venv/bin/python'
+  venv_py.parent.mkdir(parents=True)
+  venv_py.write_text('#!/bin/sh\n')
+  with patch('retarget_cache.PROJECT', fake_project), \
+       patch('robot_editor.subprocess.Popen') as popen, \
+       patch.object(Editor, 'watch_worker'), \
+       patch('g2h.capacity.identity', return_value=''):
+   popen.return_value.pid = 999999
+   self.editor.edit(self.user, self.session, dict(self.body(), request_id='8' * 32))
+  self.assertEqual(popen.call_args[0][0][0], str(venv_py))
+
+ def test_temporal_diagnostics_checks_prismatic_slide_joints(self):
+  from robot_diagnostics import temporal
+  from retarget_quality import failure_summary
+  xml = '''<mujoco><worldbody>
+    <body name="base" pos="0 0 .5"><freejoint/><geom type="box" size=".1 .1 .1"/>
+      <body name="slider" pos="0 0 .2"><joint name="lift_slide" type="slide" axis="0 0 1" range="-1 1"/><geom type="sphere" size=".05"/></body>
+      <body name="arm" pos=".2 0 0"><joint name="arm_hinge" type="hinge" axis="0 1 0" range="-1 1"/><geom type="sphere" size=".05"/></body>
+    </body></worldbody></mujoco>'''
+  m = mj.MjModel.from_xml_string(xml)
+  q = np.tile(m.qpos0, (20, 1))
+  adr = int(m.jnt_qposadr[m.joint('lift_slide').id])
+  q[:, adr] = np.linspace(0.0, 0.2, 20)
+  ok = temporal(m, q, 30.0)
+  self.assertTrue(ok['passed'], ok)
+  q[10:, adr] += 0.5
+  bad = temporal(m, q, 30.0)
+  self.assertFalse(bad['passed'])
+  slide_events = [e for e in bad['events'] if e['kind'] == 'joint_step' and e['part'] == 'lift_slide']
+  self.assertEqual(len(slide_events), 1)
+  self.assertEqual(slide_events[0]['frame'], 10)
+  self.assertAlmostEqual(slide_events[0]['limit'], 0.25)
+  summary = failure_summary({'checks': {'temporal_continuity': False}, 'temporal': bad})
+  self.assertIn('lift_slide', summary)
+
 if __name__=='__main__':unittest.main()

@@ -148,6 +148,24 @@ def hard_deadline(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
+def _build_service(root, config=None, preview_assets=None):
+    scripts_dir = str(Path(__file__).resolve().parent)
+    project_dir = str(Path(__file__).resolve().parents[1])
+    for entry in (project_dir, scripts_dir):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+    from g2h.human_rig import ASSETS
+    from harness_service import HarnessService, PROJECT
+    from review_server import Store as ReviewStore
+    topics = Path(config) if config is not None else PROJECT / 'data/farm/topics.json'
+    if preview_assets is not None:
+        assets = Path(preview_assets)
+    else:
+        primary = PROJECT / 'third_party/HY-Motion-1.0/scripts/gradio/static/assets/dump_wooden'
+        assets = primary if (primary / 'kintree.bin').is_file() and (primary / 'j_template.bin').is_file() else ASSETS
+    return HarnessService(root, legacy_store=ReviewStore(root, topics, assets))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
@@ -159,9 +177,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         _bounds(args.max_ticks, args.max_seconds, args.poll_seconds)
-        from harness_service import HarnessService
         from review_access import active_account
-        runner = Runner(HarnessService(args.root), lambda owner: active_account(args.root, owner))
+        runner = Runner(_build_service(args.root), lambda owner: active_account(args.root, owner))
         with hard_deadline(args.max_seconds):
             result = runner.run(args.owner, args.task_id, max_ticks=args.max_ticks,
                                 max_seconds=args.max_seconds, poll_seconds=args.poll_seconds)

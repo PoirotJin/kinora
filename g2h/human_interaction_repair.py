@@ -49,29 +49,23 @@ def _fit_personal_contacts(arrays, scene, rest, parents, contacts):
     return candidate if np.all(continuity(candidate) <= limits) else arrays
 
 
-def repair(arrays, scene, rest, parents, *, quality=None):
-    if quality is None:
-        quality = report(arrays, scene, rest, parents)
-    misses = personal_wrist_misses(scene, quality)
-    if misses:
-        fitted = _fit_personal_contacts(arrays, scene, rest, parents, misses)
-        if fitted is not arrays:
-            report_after = report(fitted, scene, rest, parents)
-            changed = np.any(fitted['smpl_poses'] != arrays['smpl_poses'], axis=1)
-            return fitted, dict(version='personal-wrist-fit-v1', status='repaired',
-                                max_penetration_m=report_after['max_skeleton_penetration_m'],
-                                modified_frames=int(changed.sum()))
-    if scene.get('carry_grip'):
-        from .carry_grip import fit
-        gripped = fit(arrays, scene, rest, parents)
-        after = report(gripped,scene,rest,parents)
-        if after['passed']:
-            return gripped, dict(version='two-hand-grip-v1',status='repaired',
-                                 max_penetration_m=after['max_skeleton_penetration_m'])
-        arrays = gripped
-    first, audit, tried_over = _repair(arrays, scene, rest, parents, lift_feet=True)
+def _changed_frames(before, after, fields=('smpl_poses', 'native_transl')):
+    frames = len(before['native_transl'])
+    changed = np.zeros(frames, dtype=bool)
+    for field in fields:
+        if field in before and field in after:
+            diff = np.asarray(after[field]) != np.asarray(before[field])
+            if diff.ndim == 1:
+                changed |= diff
+            else:
+                changed |= np.any(diff, axis=tuple(range(1, diff.ndim)))
+    return changed
+
+
+def _repair_penetration(work, scene, rest, parents):
+    first, audit, tried_over = _repair(work, scene, rest, parents, lift_feet=True)
     if tried_over and audit['penetrating_frames_after'] > len(audit['protected_penetrating_frame_indices']):
-        second, alternate, _ = _repair(arrays, scene, rest, parents, lift_feet=False)
+        second, alternate, _ = _repair(work, scene, rest, parents, lift_feet=False)
         if (alternate['penetrating_frames_after'], alternate['max_penetration_m']) < (
                 audit['penetrating_frames_after'], audit['max_penetration_m']):
             first, audit = second, alternate
@@ -82,10 +76,41 @@ def repair(arrays, scene, rest, parents, *, quality=None):
         if approach is not None:
             audit.update(approach=approach, status='repaired',
                          penetrating_frames_after=0, max_penetration_m=approach['max_penetration_m'])
-            changed = np.any(updated['smpl_poses'] != arrays['smpl_poses'], axis=1)
-            changed |= np.any(updated['native_transl'] != arrays['native_transl'], axis=1)
-            audit['modified_frames'] = int(changed.sum())
+            audit['modified_frames'] = int(_changed_frames(work, updated).sum())
             first = updated
+    return first, audit
+
+
+def repair(arrays, scene, rest, parents, *, quality=None):
+    orig = arrays
+    if quality is None:
+        quality = report(orig, scene, rest, parents)
+    misses = personal_wrist_misses(scene, quality)
+    if misses:
+        fitted = _fit_personal_contacts(orig, scene, rest, parents, misses)
+        if fitted is not orig:
+            report_after = report(fitted, scene, rest, parents)
+            return fitted, dict(version='personal-wrist-fit-v1', status='repaired',
+                                max_penetration_m=report_after['max_skeleton_penetration_m'],
+                                modified_frames=int(_changed_frames(orig, fitted, ('smpl_poses',)).sum()))
+    if scene.get('carry_grip') and not scene.get('attachments'):
+        from .carry_grip import fit
+        gripped = fit(orig, scene, rest, parents)
+        after = report(gripped, scene, rest, parents)
+        if after['passed']:
+            return gripped, dict(version='two-hand-grip-v1', status='repaired',
+                                 max_penetration_m=after['max_skeleton_penetration_m'],
+                                 modified_frames=int(_changed_frames(orig, gripped).sum()))
+        cand, cand_audit = _repair_penetration(gripped, scene, rest, parents)
+        cand_report = report(cand, scene, rest, parents)
+        if cand_report['passed']:
+            cand_audit['status'] = 'repaired'
+            cand_audit['max_penetration_m'] = cand_report['max_skeleton_penetration_m']
+            cand_audit['modified_frames'] = int(_changed_frames(orig, cand).sum())
+            return cand, cand_audit
+    first, audit = _repair_penetration(orig, scene, rest, parents)
+    if first is not orig:
+        audit['modified_frames'] = int(_changed_frames(orig, first).sum())
     return first, audit
 
 
@@ -130,6 +155,21 @@ def _repair(arrays, scene, rest, parents, *, lift_feet):
         protected[start:end] |= valid & ~violating[start:end]
         for frame in np.arange(start,end)[valid]:
             contact_anchors.setdefault(int(frame),set()).add(contact['joint_index'])
+    arrival_windows = []
+    arrival_anchors = {}
+    for point in scene.get('waypoints', ()):
+        if 'tolerance_m' not in point:
+            continue
+        a_start = int(point['frame'])
+        a_end = int(point.get('through_frame', a_start)) + 1
+        target_xz = np.asarray(point['xz_m'], dtype=float)
+        tol = float(point['tolerance_m'])
+        dist = np.linalg.norm(world[a_start:a_end, 0, [0, 2]] - target_xz, axis=1)
+        valid = dist <= tol
+        protected[a_start:a_end] |= valid & ~violating[a_start:a_end]
+        for frame in np.arange(a_start, a_end)[valid]:
+            arrival_anchors.setdefault(int(frame), []).append((target_xz, tol))
+        arrival_windows.append((a_start, a_end, target_xz, tol, valid))
     # Keep terminal samples fixed when they are already clear.
     protected[[0,frames-1]] |= baseline[[0,frames-1]] <= MAX_PENETRATION_M
     bad = np.flatnonzero(violating & ~protected)
@@ -171,11 +211,24 @@ def _repair(arrays, scene, rest, parents, *, lift_feet):
         def residual(delta):
             points = candidate(delta)
             anchors = sorted(contact_anchors.get(int(f), []))
-            return np.r_[45*np.maximum(0.,penetration(points,f).ravel()-target),
-                         18*np.maximum(0.,floor-points[[7,8,10,11],1]),
-                         100*(points[anchors]-world[f,anchors]).ravel(),
-                         np.r_[[1.5]*3,[.21]*(len(columns)-3)]*delta,
-                         .45*(delta-previous)]
+            terms = [
+                45 * np.maximum(0., penetration(points, f).ravel() - target),
+                18 * np.maximum(0., floor - points[[7, 8, 10, 11], 1]),
+                100 * (points[anchors] - world[f, anchors]).ravel(),
+            ]
+            for target_xz, tol in arrival_anchors.get(int(f), ()):
+                offset = points[0, [0, 2]] - target_xz
+                dist = float(np.linalg.norm(offset))
+                cap = tol * 0.9
+                if dist > cap and dist > 1e-12:
+                    terms.append(100.0 * offset * ((dist - cap) / dist))
+                else:
+                    terms.append(np.zeros(2))
+            terms.extend([
+                np.r_[[1.5] * 3, [.21] * (len(columns) - 3)] * delta,
+                .45 * (delta - previous),
+            ])
+            return np.concatenate(terms)
 
         initial = previous.copy()
         # An ankle or toe inside a low obstacle needs an upward escape path.
@@ -236,6 +289,11 @@ def _repair(arrays, scene, rest, parents, *, lift_feet):
         if (np.linalg.norm(np.diff(new_world,axis=0),axis=-1).max()>max(.20,old_step+1e-5)
                 or np.linalg.norm(np.diff(new_world,n=2,axis=0),axis=-1).max()>max(120/900,old_accel+1e-5)):
             continue
+        if any(
+            np.any(valid & (np.linalg.norm(new_world[a_start:a_end, 0, [0, 2]] - target_xz, axis=1) > tol))
+            for a_start, a_end, target_xz, tol, valid in arrival_windows
+        ):
+            continue
         updated=dict(arrays)
         for name,value in {
             'native_keypoints3d':xyz,'native_transl':trial_trans,'smpl_trans':trial_trans,
@@ -249,6 +307,9 @@ def _repair(arrays, scene, rest, parents, *, lift_feet):
         if any(np.any((np.asarray(a['distance_m'])<=item['tolerance_m']) &
                       (np.asarray(b['distance_m'])>item['tolerance_m']))
                for item,a,b in zip(scene['contacts'],before['contacts'],after['contacts'])):
+            continue
+        if any(a['passed'] and not b['passed']
+               for a, b in zip(before.get('arrivals', ()), after.get('arrivals', ()))):
             continue
         best,best_cost=updated,cost
         summary.update(status='repaired', modified_frames=len(selected),

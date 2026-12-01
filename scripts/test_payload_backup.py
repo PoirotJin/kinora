@@ -158,6 +158,21 @@ class PayloadBackupTests(unittest.TestCase):
                         self.assertLessEqual(hf.call_count, 32)
                         self.assertEqual(hf.call_count, 32)
 
+    def test_vanished_source_between_inventory_and_copy_is_skipped_cleanly(self):
+        second = self.shard.with_name('motions_000002.pkl')
+        second.write_bytes(b'second shard bytes')
+        real_inventory = backup.inventory
+        def inventory_then_unlink(*args, **kwargs):
+            rows = real_inventory(*args, **kwargs)
+            self.shard.unlink()
+            return rows
+        with patch.object(backup, 'inventory', side_effect=inventory_then_unlink):
+            report = backup.backup(self.root, self.target)
+        self.assertFalse(report['complete'])
+        self.assertEqual([e['path'] for e in report['files']], ['topics/walking/motions_000002.pkl'])
+        self.assertEqual([e['path'] for e in report['skipped']], ['topics/walking/motions_000001.pkl'])
+        self.assertFalse((self.target / 'latest.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

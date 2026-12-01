@@ -671,5 +671,113 @@ class Tests(unittest.TestCase):
         self.assertIn("if 'wrist' in name:lower[str(adr)]=upper[str(adr)]=float(np.clip(0.,lo,hi))", src)
         self.assertIn("No hand/finger retargeting; wrist joints fixed at neutral where present", src)
 
+    def test_soft_failed_direction_semantics_triggers_retry_on_zero_exit(self):
+        import sys
+        from unittest.mock import Mock, patch
+
+        key = self.submit()['id']
+        folder = self.queue.folder / key
+
+        def soft_fail_solver(*args, **kwargs):
+            (folder / 'result.npz').write_bytes(b'candidate')
+            (folder / 'preview.json').write_text('{}')
+            (folder / 'quality.json').write_text(json.dumps({
+                'version': 'robot-quality-v3', 'export_allowed': False, 'status': 'failed',
+            }))
+            (folder / 'semantic.json').write_text(json.dumps({
+                'status': 'fail', 'reasons': ['方向不符'],
+            }))
+            return Mock(returncode=0, poll=Mock(return_value=0))
+
+        def fake_retry(queue, row, report):
+            queue.update(row['id'], status='failed', message='方向语义不符；已提高朝向保持权重，自动重试 2/3')
+
+        with patch('review_retarget.os.nice'), patch('semantic_retarget.preflight', return_value=True), \
+             patch('retarget_cache.identity', return_value=None), \
+             patch('review_retarget.subprocess.Popen', side_effect=soft_fail_solver), \
+             patch('semantic_retarget.retry_robot', side_effect=fake_retry) as retry, \
+             patch.object(sys, 'argv', ['review_retarget.py', 'worker', '1']):
+            self.queue.work()
+        retry.assert_called_once()
+        row = self.queue.get(key, self.a)
+        self.assertEqual(row['status'], 'failed')
+        self.assertTrue((folder / 'quarantine' / 'result.npz').is_file())
+        self.assertFalse((folder / 'result.npz').exists())
+
+    def test_fast_engine_falls_back_on_scene_spec_short_clip_and_accel_error(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import fast_retarget_engine
+
+        key = self.submit()['id']
+        base_motion = {
+            'fps': 30.0,
+            'native_keypoints3d': np.zeros((10, 52, 3), dtype=np.float64),
+            'native_transl': np.zeros((10, 3), dtype=np.float64),
+        }
+        fake_accel = SimpleNamespace(
+            SUPPORTED_FAMILIES=('g1',),
+            ENGINE_VERSION='test-accel',
+            retarget_human52=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('synthetic accel boom')),
+        )
+        template = np.zeros((52, 3), dtype=np.float64)
+        template[15, 1] = 1.6  # valid height = 1.75m
+
+        # 1. scene_spec_json present -> fallback (or ValueError with NO_FALLBACK=1)
+        scene_record = {'text': 'sit on chair', 'motion': {**base_motion, 'scene_spec_json': '{}'}}
+        with patch.object(fast_retarget_engine, '_load_accel', return_value=fake_accel), \
+             patch('g2h.farm_index.read_motion', return_value=scene_record), \
+             patch.object(fast_retarget_engine, '_fallback_to_standard', return_value='fallback-scene') as fb:
+            self.assertEqual(fast_retarget_engine.run(self.root, key, 'm00000001', robot=ROBOT), 'fallback-scene')
+            self.assertEqual(fb.call_args[0][-1], 'scene_spec_present')
+        with patch.dict(os.environ, {'KINORA_ACCEL_NO_FALLBACK': '1'}), \
+             patch.object(fast_retarget_engine, '_load_accel', return_value=fake_accel), \
+             patch('g2h.farm_index.read_motion', return_value=scene_record):
+            with self.assertRaises(ValueError):
+                fast_retarget_engine.run(self.root, key, 'm00000001', robot=ROBOT)
+
+        # 2. 2-frame clip -> fallback (or ValueError with NO_FALLBACK=1)
+        short_motion = {
+            'fps': 30.0,
+            'native_keypoints3d': np.zeros((2, 52, 3), dtype=np.float64),
+            'native_transl': np.zeros((2, 3), dtype=np.float64),
+        }
+        short_record = {'text': 'two frames', 'motion': short_motion}
+        with patch.object(fast_retarget_engine, '_load_accel', return_value=fake_accel), \
+             patch('g2h.farm_index.read_motion', return_value=short_record), \
+             patch('g2h.human_rig.motion_rig', return_value=(template, None)), \
+             patch('retarget_engine.world_points', return_value=np.zeros((2, 22, 3))), \
+             patch.object(fast_retarget_engine, '_fallback_to_standard', return_value='fallback-short') as fb:
+            self.assertEqual(fast_retarget_engine.run(self.root, key, 'm00000001', robot=ROBOT), 'fallback-short')
+            self.assertEqual(fb.call_args[0][-1], 'short_clip')
+        with patch.dict(os.environ, {'KINORA_ACCEL_NO_FALLBACK': '1'}), \
+             patch.object(fast_retarget_engine, '_load_accel', return_value=fake_accel), \
+             patch('g2h.farm_index.read_motion', return_value=short_record), \
+             patch('g2h.human_rig.motion_rig', return_value=(template, None)), \
+             patch('retarget_engine.world_points', return_value=np.zeros((2, 22, 3))):
+            with self.assertRaises(ValueError):
+                fast_retarget_engine.run(self.root, key, 'm00000001', robot=ROBOT)
+
+        # 3. Runtime exception inside accel.retarget_human52 -> fallback (or re-raise with NO_FALLBACK=1)
+        fake_model = SimpleNamespace(nq=30, nv=29)
+        normal_record = {'text': 'walk', 'motion': base_motion}
+        with patch.object(fast_retarget_engine, '_load_accel', return_value=fake_accel), \
+             patch('g2h.farm_index.read_motion', return_value=normal_record), \
+             patch('g2h.human_rig.motion_rig', return_value=(template, None)), \
+             patch('retarget_engine.world_points', return_value=np.zeros((10, 22, 3))), \
+             patch('mujoco.MjModel.from_xml_path', return_value=fake_model), \
+             patch.object(fast_retarget_engine, '_fallback_to_standard', return_value='fallback-err') as fb:
+            self.assertEqual(fast_retarget_engine.run(self.root, key, 'm00000001', robot=ROBOT), 'fallback-err')
+            self.assertEqual(fb.call_args[0][-1], 'accel_error:RuntimeError')
+        with patch.dict(os.environ, {'KINORA_ACCEL_NO_FALLBACK': '1'}), \
+             patch.object(fast_retarget_engine, '_load_accel', return_value=fake_accel), \
+             patch('g2h.farm_index.read_motion', return_value=normal_record), \
+             patch('g2h.human_rig.motion_rig', return_value=(template, None)), \
+             patch('retarget_engine.world_points', return_value=np.zeros((10, 22, 3))), \
+             patch('mujoco.MjModel.from_xml_path', return_value=fake_model):
+            with self.assertRaisesRegex(RuntimeError, 'synthetic accel boom'):
+                fast_retarget_engine.run(self.root, key, 'm00000001', robot=ROBOT)
+
 
 if __name__=='__main__':unittest.main()

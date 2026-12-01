@@ -231,6 +231,136 @@ class ObjectResponseTests(unittest.TestCase):
         self.assertEqual(manual_scene['attachments'][0]['start_frame'], 18)
         self.assertEqual(manual_scene['attachments'][0]['end_frame'], 58)
 
+    def test_attach_object_int_center_m_and_post_repair_re_coupling(self):
+        # 1. Integer center_m with auto_place=False must NOT truncate trajectory to int64.
+        arrays, rest, parents = _standing_walk_motion(frames=90, walk_z=0.5, raise_arms_window=(20, 65))
+        int_objs = [{'id': 'box', 'center_m': [0, 1, 1], 'size_m': [0.46, 0.32, 0.34], 'heading_deg': 0}]
+        updated, sc, rep = object_response.attach_object_to_motion(
+            arrays, int_objs,
+            {'object_id': 'box', 'start_frame': 20, 'end_frame': 65,
+             'auto_detect': False, 'mode': 'carry', 'auto_place': False},
+            rest, parents,
+        )
+        self.assertTrue(rep['object_response']['attachments'][0]['passed'], rep['object_response'])
+        self.assertLess(rep['object_response']['max_slip_m'], 0.001)
+        centers = human_interaction.object_centers(sc['objects'][0], 90)
+        self.assertEqual(centers.dtype, np.float64)
+        self.assertFalse(np.allclose(centers[20:65], np.round(centers[20:65])))
+
+        # 2. When _repair modifies arrays to clear penetration on a second curb object,
+        # attach_object_to_motion must re-couple and report true < 1mm slip on the returned motion/scene.
+        walk_arrays, rest, parents = _standing_walk_motion(frames=90, walk_z=1.0, raise_arms_window=(20, 65))
+        world = object_response._world_joints(walk_arrays, rest)
+        # Place a small curb penetrating the right foot around frame 40 (inside carry window [20, 65)).
+        foot40 = world[40, 8]
+        curb = {
+            'id': 'curb',
+            'center_m': [float(foot40[0]), float(foot40[1]), float(foot40[2])],
+            'size_m': [0.14, 0.14, 0.14],
+            'heading_deg': 0.0,
+            'trajectory': [
+                {'frame': 0, 'center_m': [2.0, 0.07, 0.0]},
+                {'frame': 38, 'center_m': [2.0, 0.07, 0.0]},
+                {'frame': 40, 'center_m': [float(foot40[0]), float(foot40[1]), float(foot40[2])]},
+                {'frame': 42, 'center_m': [2.0, 0.07, 0.0]},
+            ],
+        }
+        curb['center_m'] = [2.0, 0.07, 0.0]
+        box = {'id': 'parcel', 'center_m': [0.0, 0.95, 0.45], 'size_m': [0.46, 0.32, 0.34], 'heading_deg': 0.0}
+        out_arr, out_sc, out_rep = object_response.attach_object_to_motion(
+            walk_arrays, [box, curb],
+            {'object_id': 'parcel', 'start_frame': 20, 'end_frame': 65,
+             'auto_detect': False, 'mode': 'carry', 'auto_place': True},
+            rest, parents,
+        )
+        # Measure true slip directly on the returned arrays and scene!
+        out_world = object_response._world_joints(out_arr, rest)
+        box_out = next(o for o in out_sc['objects'] if o['id'] == 'parcel')
+        actual_centers = human_interaction.object_centers(box_out, 90)
+        rot = Rotation.from_euler('y', box_out['heading_deg'], degrees=True)
+        att = out_sc['attachments'][0]
+        true_slips = [
+            np.linalg.norm(out_world[20:65, j] - (actual_centers[20:65] + rot.apply(a)), axis=1)
+            for j, a in zip(att['joints'], att['anchors_m'])
+        ]
+        true_max_slip = float(np.concatenate(true_slips).max())
+        self.assertAlmostEqual(out_rep['object_response']['max_slip_m'], true_max_slip, places=6)
+        self.assertLess(true_max_slip, 0.001)
+        self.assertTrue(out_rep['object_response']['attachments'][0]['passed'])
+
+    def test_couple_grasped_objects_unsorted_adjacent_and_overlapping_multi_windows(self):
+        arrays, rest, parents = _standing_walk_motion(frames=90, walk_z=1.5)
+        anchors = [[0.23, 0.0, -0.05], [-0.23, 0.0, -0.05]]
+        box = {'id': 'crate', 'center_m': [0.0, 0.95, 0.36], 'size_m': [0.46, 0.32, 0.34], 'heading_deg': 0.0}
+
+        def measure_true_slips(arr, sc):
+            w = object_response._world_joints(arr, rest)
+            o_map = {o['id']: o for o in sc['objects']}
+            out = []
+            for a in sc['attachments']:
+                o = o_map[a['object_id']]
+                c = human_interaction.object_centers(o, len(arr['native_transl']))
+                r = Rotation.from_euler('y', o['heading_deg'], degrees=True)
+                s, e = a['start_frame'], a['end_frame']
+                sl = [np.linalg.norm(w[s:e, j] - (c[s:e] + r.apply(anc)), axis=1)
+                      for j, anc in zip(a['joints'], a['anchors_m'])]
+                out.append(float(np.concatenate(sl).max()))
+            return out
+
+        # (a) Unsorted non-overlapping attachments [50, 75) then [15, 35) on the same object.
+        unsorted_scene = {
+            'kind': human_interaction.VERSION, 'objects': [copy.deepcopy(box)],
+            'waypoints': [{'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0}],
+            'keyframes': [], 'contacts': [],
+            'attachments': [
+                {'object_id': 'crate', 'start_frame': 50, 'end_frame': 75, 'mode': 'carry', 'joints': [20, 21], 'anchors_m': anchors},
+                {'object_id': 'crate', 'start_frame': 15, 'end_frame': 35, 'mode': 'carry', 'joints': [20, 21], 'anchors_m': anchors},
+            ],
+        }
+        u_arr, u_sc, u_audit = object_response.couple_grasped_objects(arrays, unsorted_scene, rest, parents)
+        human_interaction.check(u_sc, 90)
+        true_u = measure_true_slips(u_arr, u_sc)
+        for rep_a, true_s in zip(u_audit['attachments'], true_u):
+            self.assertAlmostEqual(rep_a['max_slip_m'], true_s, places=6)
+            self.assertLess(true_s, 0.001)
+            self.assertTrue(rep_a['passed'])
+
+        # (b) Sorted adjacent attachments [15, 35) then [35, 65) on the same object (different anchors/modes).
+        alt_anchors = [[0.23, 0.0, 0.05], [-0.23, 0.0, 0.05]]
+        adj_scene = {
+            'kind': human_interaction.VERSION, 'objects': [copy.deepcopy(box)],
+            'waypoints': [{'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0}],
+            'keyframes': [], 'contacts': [],
+            'attachments': [
+                {'object_id': 'crate', 'start_frame': 15, 'end_frame': 35, 'mode': 'carry', 'joints': [20, 21], 'anchors_m': anchors},
+                {'object_id': 'crate', 'start_frame': 35, 'end_frame': 65, 'mode': 'follow_hands', 'joints': [20, 21], 'anchors_m': alt_anchors},
+            ],
+        }
+        a_arr, a_sc, a_audit = object_response.couple_grasped_objects(arrays, adj_scene, rest, parents)
+        human_interaction.check(a_sc, 90)
+        true_a = measure_true_slips(a_arr, a_sc)
+        for rep_a, true_s in zip(a_audit['attachments'], true_a):
+            self.assertAlmostEqual(rep_a['max_slip_m'], true_s, places=6)
+            self.assertLess(true_s, 0.001)
+            self.assertTrue(rep_a['passed'])
+
+        # (c) Deliberately overlapping conflicting attachments: audit must truthfully reflect final slip (no stale passed=True).
+        ov_scene = {
+            'kind': human_interaction.VERSION, 'objects': [copy.deepcopy(box)],
+            'waypoints': [{'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0}],
+            'keyframes': [], 'contacts': [],
+            'attachments': [
+                {'object_id': 'crate', 'start_frame': 15, 'end_frame': 45, 'mode': 'carry', 'joints': [20, 21], 'anchors_m': anchors},
+                {'object_id': 'crate', 'start_frame': 30, 'end_frame': 60, 'mode': 'carry', 'joints': [20, 21], 'anchors_m': alt_anchors},
+            ],
+        }
+        o_arr, o_sc, o_audit = object_response.couple_grasped_objects(arrays, ov_scene, rest, parents)
+        true_o = measure_true_slips(o_arr, o_sc)
+        for rep_a, true_s in zip(o_audit['attachments'], true_o):
+            self.assertAlmostEqual(rep_a['max_slip_m'], true_s, places=6)
+            self.assertEqual(rep_a['passed'], true_s < 0.001)
+        self.assertFalse(o_audit['attachments'][0]['passed'])
+
     def test_collection_kimodo_wires_sole_alignment_and_scene_contact_repairs(self):
         from g2h.generation_backend import KIMODO_MODEL, current_recipe
         from scripts import collection_kimodo
@@ -676,8 +806,170 @@ class MultiActorAndPairedTests(unittest.TestCase):
         with patch('g2h.paired_scene.fk', side_effect=parallel_fk):
             plans = paired_scene.interaction_plans('carry_box', 90)
         for plan in plans:
+            human_interaction.check(plan, 90)
             for kf in plan['keyframes']:
                 self.assertTrue(np.isfinite(kf['body_rotvecs']).all())
+                self.assertTrue(all(abs(v) <= np.pi for row in kf['body_rotvecs'] for v in row))
+        # Verify antiparallel wrist in actor 0 gets 180-deg fallback <= math.pi (not > pi).
+        self.assertGreater(abs(plans[0]['keyframes'][1]['body_rotvecs'][20][1]), 3.14)
+        self.assertLessEqual(abs(plans[0]['keyframes'][1]['body_rotvecs'][20][1]), np.pi)
+
+        # Verify multi_actor co_carry also applies antiparallel fallback and passes check().
+        with patch('g2h.multi_actor.fk', side_effect=parallel_fk):
+            m_plans = multi_actor.build_multi_plans({
+                'duration': 3,
+                'actors': [
+                    {'id': 'a1', 'start_xz_m': [0.0, -0.8], 'heading_deg': 0.0},
+                    {'id': 'a2', 'start_xz_m': [0.0, 0.8], 'heading_deg': 180.0},
+                ],
+                'interactions': [{'kind': 'co_carry', 'actors': [0, 1]}],
+            })
+        for mp in m_plans:
+            human_interaction.check(mp['scene'], 90)
+        # Actor 0 wrist=21 (index 20 in body_rotvecs) hits antiparallel fallback -> ~pi around Y, NOT [0,0,0]!
+        self.assertGreater(abs(m_plans[0]['scene']['keyframes'][1]['body_rotvecs'][20][1]), 3.14)
+        self.assertLessEqual(abs(m_plans[0]['scene']['keyframes'][1]['body_rotvecs'][20][1]), np.pi)
+
+    def test_paired_contact_report_rotated_anchor_bounds_and_empty_contacts(self):
+        # 1. Rotated box (heading_deg=90): world anchor must be rotated by heading_deg.
+        obj = {'id': 'box', 'center_m': [1.0, 1.0, 2.0], 'size_m': [0.4, 0.4, 0.4], 'heading_deg': 90.0}
+        anchor = [0.0, 0.0, 0.2]
+        world_anchor = np.array([1.0, 1.0, 2.0]) + Rotation.from_euler('y', 90.0, degrees=True).apply(anchor)
+        plan = {
+            'objects': [obj],
+            'contacts': [{'start_frame': 5, 'end_frame': 15, 'object_id': 'box',
+                          'joint_index': 21, 'anchor_m': anchor, 'tolerance_m': 0.02}],
+        }
+        track = np.zeros((30, 52, 3))
+        track[:, 21] = world_anchor
+        rep = paired_scene.contact_report('carry_box', [plan, plan], [track, track])
+        self.assertTrue(rep['passed'], rep)
+        self.assertAlmostEqual(rep['contacts'][0]['maximum_m'], 0.0, places=6)
+
+        # 2. Out-of-bounds contact windows must raise ValueError (not truncate or empty-max crash).
+        with self.assertRaises(ValueError):
+            paired_scene.contact_report('carry_box', [plan, plan], [track[:10], track[:10]])
+        bad_plan = {'objects': [obj], 'contacts': [{'start_frame': 60, 'end_frame': 70, 'object_id': 'box',
+                                                    'joint_index': 21, 'anchor_m': anchor, 'tolerance_m': 0.02}]}
+        with self.assertRaises(ValueError):
+            paired_scene.contact_report('carry_box', [bad_plan, bad_plan], [track, track])
+
+        # 3. Empty contacts on handshake must not raise IndexError.
+        empty_plan = {'objects': [obj], 'contacts': []}
+        empty_rep = paired_scene.contact_report('handshake', [empty_plan, empty_plan], [track, track])
+        self.assertFalse(empty_rep['passed'])
+        self.assertEqual(empty_rep['contacts'], [])
+
+    def test_multi_actor_report_bounds_and_disjoint_pairwise_windows(self):
+        obj = {'id': 'shared-box', 'center_m': [0.0, 1.0, 0.0], 'size_m': [0.6, 0.4, 0.4], 'heading_deg': 0.0}
+        # Disjoint contact windows: actor A on [10,20)+[60,70), actor B on [30,50).
+        plan_a = {
+            'objects': [obj],
+            'contacts': [
+                {'start_frame': 10, 'end_frame': 20, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+                {'start_frame': 60, 'end_frame': 70, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+            ],
+        }
+        plan_b = {
+            'objects': [obj],
+            'contacts': [
+                {'start_frame': 30, 'end_frame': 50, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [-0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+            ],
+        }
+        track_a = np.zeros((80, 52, 3))
+        track_b = np.zeros((80, 52, 3))
+        track_a[:, 0] = [-1.0, 0.9, 0.0]
+        track_b[:, 0] = [1.0, 0.9, 0.0]
+        # Actor A wrist is far away during [30, 50) (not touching box), exact during [10,20) and [60,70).
+        track_a[:, 20] = [-2.0, 1.0, 0.0]
+        track_a[10:20, 20] = [0.3, 1.0, 0.0]
+        track_a[60:70, 20] = [0.3, 1.0, 0.0]
+        track_b[30:50, 20] = [-0.3, 1.0, 0.0]
+        rep = multi_actor.multi_actor_report([plan_a, plan_b], [track_a, track_b])
+        self.assertTrue(rep['passed'], rep)
+        self.assertEqual(rep['shared_interactions'], [])
+
+        # Out-of-bounds frames must raise ValueError instead of silently truncating or crashing.
+        with self.assertRaises(ValueError):
+            multi_actor.multi_actor_report([plan_a, plan_b], [track_a[:15], track_b[:15]])
+        with self.assertRaises(ValueError):
+            multi_actor.multi_actor_report([plan_a, plan_b], [track_a[:55], track_b[:55]])
+
+        # Two separate true overlap windows [15, 25) and [55, 65) produce two shared_interactions.
+        plan_a2 = {
+            'objects': [obj],
+            'contacts': [
+                {'start_frame': 10, 'end_frame': 30, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+                {'start_frame': 50, 'end_frame': 70, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+            ],
+        }
+        plan_b2 = {
+            'objects': [obj],
+            'contacts': [
+                {'start_frame': 15, 'end_frame': 25, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [-0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+                {'start_frame': 55, 'end_frame': 65, 'object_id': 'shared-box', 'joint_index': 20, 'anchor_m': [-0.3, 0.0, 0.0], 'tolerance_m': 0.05},
+            ],
+        }
+        track_a2 = track_a.copy(); track_a2[10:30, 20] = [0.3, 1.0, 0.0]; track_a2[50:70, 20] = [0.3, 1.0, 0.0]
+        track_b2 = track_b.copy(); track_b2[15:25, 20] = [-0.3, 1.0, 0.0]; track_b2[55:65, 20] = [-0.3, 1.0, 0.0]
+        rep2 = multi_actor.multi_actor_report([plan_a2, plan_b2], [track_a2, track_b2])
+        self.assertTrue(rep2['passed'], rep2)
+        self.assertEqual([(s['start_frame'], s['end_frame']) for s in rep2['shared_interactions']], [(15, 25), (55, 65)])
+
+    def test_multi_actor_boundary_start_zero_and_end_frames_no_arms_down_conflict(self):
+        rest, parents = load()
+        for kind in ('handshake', 'co_carry'):
+            for s_frame, e_frame in ((0, 90), (0, 45), (45, 90)):
+                with self.subTest(kind=kind, s_frame=s_frame, e_frame=e_frame):
+                    plans = multi_actor.build_multi_plans({
+                        'duration': 3,
+                        'actors': [
+                            {'id': 'a1', 'start_xz_m': [0.0, -0.8], 'heading_deg': 0.0},
+                            {'id': 'a2', 'start_xz_m': [0.0, 0.8], 'heading_deg': 180.0},
+                        ],
+                        'interactions': [{'kind': kind, 'actors': [0, 1], 'start_frame': s_frame, 'end_frame': e_frame}],
+                    })
+                    joints_list = []
+                    final_plans = []
+                    for plan in plans:
+                        sc = plan['scene']
+                        human_interaction.check(sc, 90)
+                        indices, roots, headings, _, _ = human_interaction.world_targets(sc, 90)
+                        # Verify keyframe frames include boundary s_frame and e_frame - 1 without arms-down conflict.
+                        self.assertIn(s_frame, indices.tolist())
+                        self.assertIn(e_frame - 1, indices.tolist())
+                        full_roots = np.column_stack([np.interp(np.arange(90), indices, roots[:, ax]) for ax in range(3)])
+                        local = np.zeros((90, 52, 3))
+                        interp_yaw = np.interp(np.arange(90), indices, np.unwrap(np.deg2rad(headings)))
+                        local[:, 0] = Rotation.from_rotvec(interp_yaw[:, None] * np.array([0.0, 1.0, 0.0])).as_rotvec()
+                        key_rot = np.array([k['body_rotvecs'] for k in sc['keyframes']], dtype=float)
+                        for j in range(1, 22):
+                            for ax in range(3):
+                                local[:, j, ax] = np.interp(np.arange(90), indices, key_rot[:, j - 1, ax])
+                        pts, _ = fk(Rotation.from_rotvec(local.reshape(-1, 3)).as_matrix().reshape(90, 52, 3, 3), rest, parents)
+                        world = pts - pts[:, :1] + full_roots[:, None, :]
+                        # Check exact boundary keyframes s_frame and e_frame - 1 meet contact anchors directly!
+                        obj0 = sc['objects'][0]
+                        obj_centers = human_interaction.object_centers(obj0, 90)
+                        obj_rot = Rotation.from_euler('y', obj0['heading_deg'], degrees=True)
+                        for c in sc['contacts']:
+                            for boundary_f in (s_frame, e_frame - 1):
+                                target_pt = obj_centers[boundary_f] + obj_rot.apply(c['anchor_m'])
+                                err_b = float(np.linalg.norm(world[boundary_f, c['joint_index']] - target_pt))
+                                self.assertLess(err_b, 0.02, f'boundary frame {boundary_f} wrist err={err_b}')
+                        if sc.get('attachments'):
+                            arr = {
+                                'fps': np.asarray(30),
+                                'native_keypoints3d': pts.astype(np.float32),
+                                'native_transl': (full_roots - rest[0]).astype(np.float32),
+                                'smpl_poses': local.reshape(90, 156).astype(np.float32),
+                            }
+                            arr, sc, _ = object_response.couple_grasped_objects(arr, sc, rest, parents)
+                            world = object_response._world_joints(arr, rest)
+                        joints_list.append(world)
+                        final_plans.append(sc)
+                    rep = multi_actor.multi_actor_report(final_plans, joints_list)
+                    self.assertTrue(rep['passed'], rep)
 
     def test_bvh_convert_mismatched_calibration_channels_raises_value_error(self):
         from g2h import bvh_import
@@ -714,6 +1006,102 @@ class MultiActorAndPairedTests(unittest.TestCase):
                 'signature': parsed[3], 'mapping': mapped, 'up': '+Y', 'forward': '+Z',
                 'units': 0.01, 'calibration_channels': [0.0] * 5,
             })
+
+    def test_multi_actor_high_objects_32_keyframes_narrow_box_duplicates_and_malformed(self):
+        # 1. Valid 32-keyframe scene without frame-0 keyframe must stay <= 32 keyframes and pass check().
+        kfs = [{
+            'frame': i + 1, 'object_id': 'box', 'pelvis_offset_m': [0.0, 0.5, 0.0],
+            'heading_deg': 0.0, 'body_rotvecs': [[0.0, 0.0, 0.0]] * 21,
+        } for i in range(32)]
+        scene_32 = {
+            'kind': human_interaction.VERSION,
+            'objects': [{'id': 'box', 'center_m': [0.0, 0.4, 0.0], 'size_m': [0.5, 0.5, 0.5], 'heading_deg': 0.0}],
+            'waypoints': [{'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0}],
+            'keyframes': kfs,
+            'contacts': [],
+        }
+        plans_32 = multi_actor.build_multi_plans({'duration': 2, 'actors': [{'id': 'a1', 'scene': scene_32}]})
+        self.assertEqual(len(plans_32[0]['scene']['keyframes']), 32)
+        human_interaction.check(plans_32[0]['scene'], 60)
+
+        # 2. 16 high objects (center_m[1] > 5.915) without asset_version must not break check() with invalid frame-0 offset.
+        high_objs = [{
+            'id': f'high-{i}', 'center_m': [float(i), 8.0, 0.0], 'size_m': [0.5, 0.5, 0.5], 'heading_deg': 0.0,
+        } for i in range(16)]
+        scene_high = {
+            'kind': human_interaction.VERSION,
+            'objects': high_objs,
+            'waypoints': [{'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0}],
+            'keyframes': [],
+            'contacts': [],
+        }
+        plans_high = multi_actor.build_multi_plans({'duration': 2, 'actors': [{'id': 'a1', 'scene': scene_high}]})
+        self.assertEqual(len(plans_high[0]['scene']['objects']), 16)
+        human_interaction.check(plans_high[0]['scene'], 60)
+
+        # 3. Narrow box (size_m[0] < 0.02) clamps co_carry anchors onto box surface and passes check().
+        narrow_plans = multi_actor.build_multi_plans({
+            'duration': 3,
+            'actors': [
+                {'id': 'a1', 'start_xz_m': [0.0, -0.7], 'heading_deg': 0.0},
+                {'id': 'a2', 'start_xz_m': [0.0, 0.7], 'heading_deg': 180.0},
+            ],
+            'interactions': [{'kind': 'co_carry', 'actors': [0, 1], 'size_m': [0.015, 0.35, 0.35]}],
+        })
+        for p in narrow_plans:
+            human_interaction.check(p['scene'], 90)
+
+        # 4. Duplicate object_id across two interactions or in payload objects raises clean ValueError.
+        with self.assertRaises(ValueError):
+            multi_actor.build_multi_plans({
+                'duration': 3,
+                'actors': [
+                    {'id': 'a1', 'start_xz_m': [-2.0, -0.7]}, {'id': 'a2', 'start_xz_m': [-2.0, 0.7]},
+                    {'id': 'a3', 'start_xz_m': [2.0, -0.7]}, {'id': 'a4', 'start_xz_m': [2.0, 0.7]},
+                ],
+                'interactions': [
+                    {'kind': 'co_carry', 'actors': [0, 1], 'object_id': 'dup-box'},
+                    {'kind': 'co_carry', 'actors': [2, 3], 'object_id': 'dup-box'},
+                ],
+            })
+        with self.assertRaises(ValueError):
+            multi_actor.build_multi_plans({
+                'duration': 2,
+                'actors': [{'id': 'a1'}],
+                'objects': [
+                    {'id': 'dup', 'center_m': [1, 0.5, 0], 'size_m': [0.4, 0.4, 0.4], 'heading_deg': 0},
+                    {'id': 'dup', 'center_m': [2, 0.5, 0], 'size_m': [0.4, 0.4, 0.4], 'heading_deg': 0},
+                ],
+            })
+
+        # 5. Malformed non-dict / missing-key inputs raise clean ValueError (never AttributeError/KeyError/TypeError).
+        for bad_payload in (
+            'not-a-dict',
+            {'duration': 2, 'actors': [{'id': 'a1', 'start_xz_m': 'bad'}]},
+            {'duration': 2, 'actors': [{'id': 'a1', 'scene': {'kind': human_interaction.VERSION, 'objects': [{'id': 'b', 'center_m': 'bad', 'heading_deg': 0}], 'waypoints': [{'frame': 0, 'xz_m': [0, 0], 'heading_deg': 0}]}}]},
+            {'duration': 2, 'actors': [{'id': 'a1', 'scene': {'kind': human_interaction.VERSION, 'objects': [], 'waypoints': [{'frame': 0, 'xz_m': 'bad', 'heading_deg': 0}]}}]},
+        ):
+            with self.assertRaises(ValueError):
+                multi_actor.build_multi_plans(bad_payload)
+
+        with self.assertRaises(ValueError):
+            multi_actor.multi_actor_report(['not-a-scene'], [np.zeros((30, 52, 3))])
+        with self.assertRaises(ValueError):
+            multi_actor.multi_actor_report([{'objects': [{'id': 'b', 'center_m': [0, 0.5, 0], 'size_m': [0.4, 0.4, 0.4], 'heading_deg': 0}], 'contacts': [{'object_id': 'b'}]}], [np.zeros((30, 52, 3))])
+        rest, parents = load()
+        with self.assertRaises(ValueError):
+            object_response.couple_grasped_objects('bad', {'objects': []}, rest, parents)
+        with self.assertRaises(ValueError):
+            object_response.couple_grasped_objects(
+                {'native_keypoints3d': np.zeros((30, 52, 3)), 'native_transl': np.zeros((30, 3)), 'smpl_poses': np.zeros((30, 156))},
+                {'objects': [{'id': 'b'}], 'attachments': [{'object_id': 'b'}]}, rest, parents,
+            )
+        with self.assertRaises(ValueError):
+            object_response.attach_object_to_motion(
+                {'native_keypoints3d': np.zeros((30, 52, 3)), 'native_transl': np.zeros((30, 3)), 'smpl_poses': np.zeros((30, 156))},
+                [{'id': 'b', 'center_m': [0, 0.5, 0], 'size_m': [0.4, 0.4, 0.4], 'heading_deg': 0}, {'id': 'bad-obj'}],
+                {'object_id': 'b'}, rest, parents,
+            )
 
 
 if __name__ == '__main__':

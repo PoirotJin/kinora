@@ -78,6 +78,40 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(iter_committed(tmp))
 
+    def test_partial_write_oserror_truncates_shard_for_subsequent_appends(self):
+        import errno
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with CollectionStore(tmp) as store:
+                self.assertTrue(store.append({"id": "a", "text": "first"}))
+                shard = Path(tmp) / "motions_000000.pkl"
+                committed_size = shard.stat().st_size
+                real_open = Path.open
+                class FailingStream:
+                    def __init__(self, inner):
+                        self._inner = inner
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        return self._inner.__exit__(*args)
+                    def write(self, data):
+                        self._inner.write(data[:5])
+                        self._inner.flush()
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                def fail_once(path, mode="r", *args, **kwargs):
+                    if path == shard and mode == "ab":
+                        return FailingStream(real_open(path, mode, *args, **kwargs))
+                    return real_open(path, mode, *args, **kwargs)
+                with patch.object(Path, "open", autospec=True, side_effect=fail_once):
+                    with self.assertRaises(OSError):
+                        store.append({"id": "b", "text": "second"})
+                self.assertEqual(shard.stat().st_size, committed_size)
+                self.assertTrue(store.append({"id": "c", "text": "third"}))
+            self.assertEqual([r["id"] for r in iter_committed(tmp)], ["a", "c"])
+            with CollectionStore(tmp) as reopened:
+                self.assertTrue(reopened.append({"id": "d", "text": "fourth"}))
+            self.assertEqual([r["id"] for r in iter_committed(tmp)], ["a", "c", "d"])
+
 
 if __name__ == "__main__":
     unittest.main()

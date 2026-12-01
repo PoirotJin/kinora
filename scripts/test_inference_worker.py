@@ -205,6 +205,22 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(worker._sanitize_error(RuntimeError('RuntimeError: CUDA OOM'), 'fallback'), 'CUDA OOM')
         self.assertEqual(worker._sanitize_error(KeyError('internal_col'), '模型推理执行失败'), '模型推理执行失败')
 
+    def test_read_metadata_supports_large_kimodo_sidecars_and_compacts_duplicate_profile(self):
+        import collection_kimodo
+        with tempfile.TemporaryDirectory(prefix='mf-meta-big-', dir='/tmp') as folder:
+            target = Path(folder) / 'motion.npz'
+            big_profile = {'version': 'kimodo-llm2vec-features-v1', 'payload': 'x' * 24000}
+            payload = {'generation_profile_sha256': metadata.digest(big_profile), 'generation_profile': big_profile}
+            metadata.write_json(metadata.metadata_path(target), payload)
+            self.assertGreater(metadata.metadata_path(target).stat().st_size, 16384)
+            self.assertEqual(metadata.read_metadata(target), payload)
+            compact = collection_kimodo._compact_feature_meta(
+                {'cache_profile': big_profile, 'execution_device': 'llm2vec_cuda_bfloat16'}, big_profile)
+            self.assertNotIn('cache_profile', compact)
+            self.assertEqual(compact['cache_profile_sha256'], metadata.digest(big_profile))
+            self.assertEqual(compact['execution_device'], 'llm2vec_cuda_bfloat16')
+            self.assertNotIn('dump_wooden', Path(collection_kimodo.__file__).read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

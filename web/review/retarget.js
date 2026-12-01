@@ -4,7 +4,7 @@ window.resetRetarget=()=>{retargetState.listing++;retargetState.focusJob=null;re
 function showRetarget(mid=''){
  if(state.saving||!leave())return false;
  retargetState.parentJob=null;
- window.closePersonal?.();
+ window.closeHarness?.();window.closePersonal?.();window.closeGadget?.();
  if(state.dirty)fillReview(state.current?.review);
  state.playing=false;state.request++;
  for(const id of ['production','workspace','gallery','monitor','tasks','storage'])$(id).hidden=true;
@@ -29,7 +29,7 @@ $('retarget-form').onsubmit=async event=>{
  if(retargetState.parentJob)execution.parent_job_id=retargetState.parentJob;
  if(retargetNew.checked)execution.force_new=true;
  if(retargetState.submission?.motion_id!==mid||retargetState.submission?.robot!==robot||JSON.stringify(retargetState.submission?.executionForm)!==JSON.stringify(execution))retargetState.submission={id:Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join(''),motion_id:mid,robot,...execution,executionForm:execution};
- try{const submitted=await api('/api/retarget',{method:'POST',body:JSON.stringify(Object.fromEntries(Object.entries(retargetState.submission).filter(([k])=>k!=='executionForm')))});if(session!==state.session)return;retargetState.submission=null;retargetState.parentJob=null;retargetState.history=false;retargetState.after=null;retargetState.focusJob=submitted.id;$('retarget-history').textContent='全部历史';$('retarget-jobs-more').hidden=true;$('retarget-notice').textContent=submitted.reused_from?'已找到已有结果，直接加载，无需重新计算。':'已提交，关闭网页后仍会继续。';await refreshRetarget(false,true);if(session===state.session&&submitted.status==='done'&&submitted.reused_from){const loaded=await previewRetarget(submitted.id);if(loaded&&session===state.session)$('retarget-notice').textContent='已加载此前的重定向结果，未重复计算。';}}
+ try{const submitted=await api('/api/retarget',{method:'POST',body:JSON.stringify(Object.fromEntries(Object.entries(retargetState.submission).filter(([k])=>k!=='executionForm')))});if(session!==state.session)return;retargetState.submission=null;retargetState.parentJob=null;retargetState.history=false;retargetState.after=null;retargetState.focusJob=submitted.id;$('retarget-history').textContent='全部历史';$('retarget-jobs-more').hidden=true;$('retarget-notice').textContent=submitted.reused_from?'已找到已有结果，直接加载，无需重新计算。':'已提交，关闭网页后仍会继续。';await refreshRetarget(false,true);if(session===state.session&&submitted.status==='done'&&submitted.reused_from){const loaded=await previewRetarget(submitted.id,submitted.robot);if(loaded&&session===state.session)$('retarget-notice').textContent='已加载此前的重定向结果，未重复计算。';}}
  catch(error){if(session===state.session)$('retarget-notice').textContent=error.message;}
  finally{if(session===state.session)$('retarget-submit').disabled=false;}
 };
@@ -64,15 +64,30 @@ async function refreshRetarget(append=false,manual=false){
    const progress=document.createElement('progress');progress.max=job.total||1;progress.value=job.done||0;progress.setAttribute('aria-label','已完成帧数');
    const status=document.createElement('p');status.textContent=(job.status==='queued'?`队列位置 ${job.queue_position}（新任务加入后可能调整） · `:'')+job.message;
    const actions=document.createElement('div');actions.className='production-actions';
+   let exportNote=null;
    if(job.status==='done'){
-    const preview=document.createElement('button');preview.textContent='播放结果';preview.onclick=()=>previewRetarget(job.id);
-    const download=document.createElement('a');download.textContent='下载 NPZ';download.href='/api/retarget/download?id='+job.id;
-    actions.append(preview,download);
+    const preview=document.createElement('button');preview.textContent='播放结果';preview.onclick=()=>previewRetarget(job.id,job.robot);
+    actions.append(preview);
+    if(job.export_verified!==false){
+     const download=document.createElement('a');download.textContent='下载 NPZ';download.href='/api/retarget/download?id='+encodeURIComponent(job.id);
+     actions.append(download);
+    }else{
+     if(job.repair_available&&!job.source_quarantined){
+      const repair=document.createElement('a');repair.textContent='下载待修复 NPZ';repair.href='/api/retarget/repair-download?id='+encodeURIComponent(job.id);
+      actions.append(repair);
+     }
+     exportNote=[job.export_reason,job.repair_warning].filter(Boolean).join(' · ')||(job.repair_available?'轨迹待修复，可下载后修复':'尚未通过当前验收，暂不可正式导出');
+    }
    }else if(['queued','running','stopping'].includes(job.status)){
     const cancel=document.createElement('button');cancel.textContent='取消';cancel.disabled=job.status==='stopping';cancel.onclick=async()=>{try{await api('/api/retarget/cancel',{method:'POST',body:JSON.stringify({id:job.id})});if(state.session===user)await refreshRetarget(false,true);}catch(e){if(state.session===user)$('retarget-notice').textContent=e.message;}};actions.append(cancel);
+   }else if(job.repair_available&&!job.source_quarantined){
+    const repair=document.createElement('a');repair.textContent='下载待修复 NPZ';repair.href='/api/retarget/repair-download?id='+encodeURIComponent(job.id);
+    actions.append(repair);
+    exportNote=[job.repair_warning,job.export_reason].filter(Boolean).join(' · ')||'可下载待修复轨迹';
    }
    const source=document.createElement('button');source.textContent='查看原始动作';source.onclick=async()=>{closeRetarget();switchPage(false);await selectMotion(job.motion_id);};actions.append(source);
    window.retargetResearchActions?.(actions,job);card.append(title,info);
+   if(exportNote){const reason=document.createElement('p');reason.className='muted';reason.textContent=exportNote;card.append(reason);}
    if(job.result_version){const v=job.result_version;const version=document.createElement('p');version.className='muted';version.textContent=`算法：${v.algorithm} · 版本：${v.algorithm_version.length>20?v.algorithm_version.slice(0,12):v.algorithm_version} · ${v.parameter_version}`;version.title=JSON.stringify(v,null,2);card.append(version);const details=document.createElement('details');details.open=expanded.has(job.id);const summary=document.createElement('summary');summary.textContent='实际参数与版本信息';const pre=document.createElement('pre');pre.textContent=JSON.stringify(v,null,2);details.append(summary,pre);card.append(details);}
    card.append(progress,status,actions);$('retarget-jobs').append(card);
   }
@@ -82,26 +97,34 @@ async function refreshRetarget(append=false,manual=false){
  }catch(error){if(state.session===user&&request===retargetState.listing)$('retarget-notice').textContent=error.message;}
  finally{if(state.session===user&&request===retargetState.listing){retargetState.polling=false;$('retarget-history').disabled=false;$('retarget-jobs-more').disabled=false;}}
 }
-async function previewRetarget(id){
+async function previewRetarget(id,robot=''){
  const seq=++retargetState.request;const user=state.session;
+ const customRobot=typeof robot==='string'&&robot.startsWith('robot_');
  try{
-  $('retarget-notice').textContent='正在加载实体模型…';
+  $('retarget-notice').textContent=customRobot?'正在加载骨架预览…':'正在加载实体模型…';
   retargetState.clip=null;retargetState.playing=false;
-  const clip=await api('/api/retarget/mesh-preview?id='+id);if(seq!==retargetState.request||user!==state.session)return;
+  let clip;
+  if(customRobot){clip=await api('/api/retarget/preview?id='+encodeURIComponent(id));}
+  else{
+   try{clip=await api('/api/retarget/mesh-preview?id='+encodeURIComponent(id));}
+   catch(err){if(err.status===400&&/preview\.json/.test(err.message||'')){clip=await api('/api/retarget/preview?id='+encodeURIComponent(id));}else throw err;}
+  }
+  if(seq!==retargetState.request||user!==state.session)return;
   const loaded=await robotViewer.load(clip);if(!loaded||seq!==retargetState.request||user!==state.session)return;
   retargetState.clip=clip;retargetState.frame=0;retargetState.playing=true;retargetState.zoom=1;
   $('retarget-notice').textContent='';
-  $('retarget-preview-title').textContent=clip.metadata.motion_id+' · '+(clip.metadata.robot_label||clip.metadata.robot||'Unitree G1 · 23 DoF');$('retarget-text').textContent=clip.metadata.text;
-  $('retarget-timeline').max=clip.frames-1;$('retarget-play').textContent='暂停';return true;
+  $('retarget-preview-title').textContent=(clip.metadata?.motion_id||id)+' · '+(clip.metadata?.robot_label||clip.metadata?.robot||robot||'Unitree G1 · 23 DoF');$('retarget-text').textContent=clip.metadata?.text||'';
+  $('retarget-timeline').max=Math.max(0,(clip.frames||1)-1);$('retarget-play').textContent='暂停';return true;
  }catch(error){if(seq===retargetState.request&&user===state.session)$('retarget-notice').textContent=error.message;}
 }
 const retargetCanvas=$('retarget-canvas');let retargetLast=0,retargetDrag=null;
 function drawRetarget(now){
  const dt=Math.min(.1,(now-retargetLast)/1000||0);retargetLast=now;
  if(!$('retarget').hidden&&!document.hidden&&retargetState.clip){
-  const s=retargetState;if(s.playing)s.frame=(s.frame+dt*s.clip.fps)%s.clip.frames;
+  const s=retargetState,fps=s.clip.fps||30;if(s.playing)s.frame=(s.frame+dt*fps)%s.clip.frames;
   const index=Math.floor(s.frame);robotViewer.render(s.clip,index,s);
-  $('retarget-timeline').value=index;$('retarget-time').textContent=`${(index/s.clip.fps).toFixed(2)} / ${s.clip.duration_s.toFixed(2)} 秒`;
+  const duration=Number.isFinite(s.clip.duration_s)?s.clip.duration_s:s.clip.frames/fps;
+  $('retarget-timeline').value=index;$('retarget-time').textContent=`${(index/fps).toFixed(2)} / ${duration.toFixed(2)} 秒`;
  }
  requestAnimationFrame(drawRetarget);
 }

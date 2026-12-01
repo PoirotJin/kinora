@@ -114,6 +114,17 @@ def register_retarget_tool(registry, service, user):
                   'reused_from': row.get('reused_from') or None,
                   'result_version': row.get('result_version')}
         if status == 'done':
+            if (row.get('export_verified') is not True
+                    or row.get('result_corrupt')
+                    or row.get('result_missing')
+                    or row.get('source_quarantined')
+                    or row.get('source_removed')):
+                actual['export_verified'] = False
+                actual['code'] = 'retarget_unverified'
+                actual['message'] = (row.get('export_reason') or row.get('message')
+                                     or 'Retarget job completed without verified export proof')
+                return {'state': 'failed', 'handle': handle, 'result': actual}
+            actual['export_verified'] = True
             actual['artifacts'] = [{'kind': 'retarget', 'job_id': job_id,
                                     'robot': row['robot'], 'name': 'result.npz',
                                     'result_version': row.get('result_version')}]

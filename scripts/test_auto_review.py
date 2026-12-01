@@ -107,6 +107,77 @@ class AutoReviewTests(unittest.TestCase):
         ar.calibrate(self.root,'v1')
         self.assertEqual(ar.detail(self.root,ids[-1])['state'],'needs_review')
 
+    def test_eligible_persists_past_5000_scores_and_revokes_on_recent_drift(self):
+        self.train()
+        ids = []
+        i = 100
+        while len(ids) < 75:
+            if ar.sampled('t' + str(i)):
+                ids.append(self.add(i, .95, 'accepted'))
+            i += 1
+        ar.calibrate(self.root, 'v1')
+        self.assertEqual(ar.detail(self.root, ids[0])['state'], 'auto_passed')
+
+        base_ts = time.time() + 1.0
+        extra_rows = []
+        recent_sampled_mid = None
+        for offset in range(5100):
+            idx = 10000 + offset
+            mid = f'm{idx:08d}'
+            tid = f't{idx}'
+            ts = base_ts + offset * 0.001
+            extra_rows.append((mid, 'v1', 'walking', tid, 'hash', ts, .95, '[]', json.dumps({'score': .95, 'version': 'v1'})))
+            if offset >= 5050 and ar.sampled(tid) and recent_sampled_mid is None:
+                recent_sampled_mid = mid
+                recent_sampled_ts = ts
+        self.assertIsNotNone(recent_sampled_mid)
+        from contextlib import closing
+        with closing(ar.connect(self.root)) as db, db:
+            db.executemany('INSERT INTO scores VALUES(?,?,?,?,?,?,?,?,?)', extra_rows)
+
+        ar.calibrate(self.root, 'v1')
+        with closing(ar.connect(self.root)) as db:
+            policy = dict(db.execute("SELECT * FROM calibration WHERE topic='walking' AND version='v1'").fetchone())
+        evidence = json.loads(policy['evidence'])
+        self.assertEqual(policy['state'], 'eligible')
+        self.assertFalse(evidence['window_exhausted'])
+        self.assertFalse(evidence['drift_detected'])
+        self.assertEqual(ar.detail(self.root, extra_rows[-1][0])['state'], 'auto_passed')
+
+        # Drift discovered beyond the first 5,000 scores still revokes eligibility.
+        reviewed_iso = datetime.datetime.fromtimestamp(recent_sampled_ts + 10.0, tz=datetime.timezone.utc).isoformat()
+        self.h.execute(
+            'INSERT OR REPLACE INTO latest VALUES(?,?)',
+            (recent_sampled_mid, json.dumps(dict(status='rejected', reviewer='tester', revision=1,
+                                                 motion_sha256='hash', updated_at=reviewed_iso))),
+        )
+        self.h.commit()
+        ar.calibrate(self.root, 'v1')
+        with closing(ar.connect(self.root)) as db:
+            policy = dict(db.execute("SELECT * FROM calibration WHERE topic='walking' AND version='v1'").fetchone())
+        evidence = json.loads(policy['evidence'])
+        self.assertEqual(policy['state'], 'validating')
+        self.assertTrue(evidence['drift_detected'])
+        self.assertEqual(ar.detail(self.root, extra_rows[-1][0])['state'], 'needs_review')
+
+    def test_window_exhausted_when_5000_scores_lack_75_validation_groups(self):
+        from contextlib import closing
+        self.train()
+        base_ts = time.time() + 1.0
+        rows = [
+            (f'm{20000 + offset:08d}', 'v1', 'walking', f'low{offset}', 'hash', base_ts + offset * 0.001,
+             .1, '[]', json.dumps({'score': .1, 'version': 'v1'}))
+            for offset in range(5000)
+        ]
+        with closing(ar.connect(self.root)) as db, db:
+            db.executemany('INSERT INTO scores VALUES(?,?,?,?,?,?,?,?,?)', rows)
+        ar.calibrate(self.root, 'v1')
+        with closing(ar.connect(self.root)) as db:
+            policy = dict(db.execute("SELECT * FROM calibration WHERE topic='walking' AND version='v1'").fetchone())
+        evidence = json.loads(policy['evidence'])
+        self.assertEqual(policy['state'], 'validating')
+        self.assertTrue(evidence['window_exhausted'])
+
 
 if __name__=='__main__':
     unittest.main()

@@ -37,4 +37,59 @@ class KeyLifecycle(unittest.TestCase):
    with self.assertRaises(Forbidden):self.keys.authenticate(key['key'],'read')
   with self.assertRaises(Forbidden):self.keys.create('alice',{})
 
+ def test_relative_root_and_cli_key_lifecycle(self):
+  import json, os, stat, subprocess, sys
+  script = Path(__file__).resolve().with_name('gadget_keys.py')
+  rel_dir = Path('rel_farm_root')
+  cwd = os.getcwd()
+  try:
+   os.chdir(self.tmp.name)
+   auth = Auth(rel_dir / 'review')
+   auth.create('bob', 'initial-test-password')
+   auth.change_password('bob', 'initial-test-password', 'current-test-password')
+   rel_keys = Keys(rel_dir)
+   created = rel_keys.create('bob', {'name': 'rel-key', 'scopes': ['read']})
+   self.assertEqual(rel_keys.authenticate(created['key'], 'read')['username'], 'bob')
+   self.assertEqual(len(rel_keys.list('bob')), 1)
+   self.assertEqual(rel_keys.identity('bob')['username'], 'bob')
+
+   key_file = self.root / 'bob-gadget.key'
+   proc = subprocess.run(
+    [sys.executable, str(script), '--root', str(rel_dir), '--owner', 'bob', 'create',
+     '--name', 'My Gadget', '--days', '30', '--key-file', str(key_file),
+     '--scope', 'read', '--scope', 'generate'],
+    capture_output=True, text=True, check=True,
+   )
+   out = json.loads(proc.stdout)
+   self.assertNotIn('key', out)
+   self.assertEqual(sorted(out['scopes']), ['generate', 'read'])
+   self.assertTrue(key_file.is_file())
+   self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+   secret = key_file.read_text().strip()
+   self.assertTrue(secret.startswith('mfg_'))
+   self.assertEqual(rel_keys.authenticate(secret, 'generate')['username'], 'bob')
+   with self.assertRaises(Forbidden):
+    rel_keys.authenticate(secret, 'retarget')
+
+   # Default CLI create without --scope is read-only.
+   ro_file = self.root / 'bob-ro.key'
+   subprocess.run(
+    [sys.executable, str(script), '--root', str(rel_dir), '--owner', 'bob', 'create', '--key-file', str(ro_file)],
+    capture_output=True, text=True, check=True,
+   )
+   ro_secret = ro_file.read_text().strip()
+   self.assertEqual(rel_keys.authenticate(ro_secret, 'read')['username'], 'bob')
+   with self.assertRaises(Forbidden):
+    rel_keys.authenticate(ro_secret, 'generate')
+
+   rev = subprocess.run(
+    [sys.executable, str(script), '--root', str(rel_dir), '--owner', 'bob', 'revoke', '--id', out['id']],
+    capture_output=True, text=True, check=True,
+   )
+   self.assertTrue(json.loads(rev.stdout)['ok'])
+   with self.assertRaises(Forbidden):
+    rel_keys.authenticate(secret, 'read')
+  finally:
+   os.chdir(cwd)
+
 if __name__=='__main__':unittest.main()

@@ -599,6 +599,260 @@ class HumanInteraction(unittest.TestCase):
         self.assertFalse(audit['passed'])
         self.assertNotEqual(valid['keyframes'][0]['body_rotvecs'], key['body_rotvecs'])
 
+    def test_video_pose_sweep_30_to_459_caps_keyframes_at_32(self):
+        import video_observations
+        from g2h import video_pose
+
+        max_frames = 459
+        arr = {
+            'smpl_poses': np.zeros((max_frames, 156), dtype=float),
+            'native_transl': np.column_stack([
+                np.zeros(max_frames),
+                np.zeros(max_frames),
+                np.linspace(0.0, 2.0, max_frames),
+            ]),
+        }
+        rel = np.ones(max_frames, dtype=float)
+        dummy_world = np.zeros((max_frames, 33, 3), dtype=np.float32)
+        dummy_conf = np.ones((max_frames, 33), dtype=np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Check critical boundary lengths and full 30..459 sweep via segmentation + scene_conditions.
+            for total in range(30, 460):
+                shots = [{'start_frame': 0, 'end_frame': total}]
+                sub_arr = {
+                    'smpl_poses': arr['smpl_poses'][:total],
+                    'native_transl': arr['native_transl'][:total],
+                }
+                reports = [{'start_frame': 0, 'end_frame': total, 'cut_joint_jump_m': 0.0, 'continuous': True}]
+                with patch.object(video_observations, 'prepare_shots', return_value=shots), \
+                     patch.object(video_observations, 'tracked_landmarks', return_value=(dummy_world[:total], dummy_world[:total], dummy_conf[:total])), \
+                     patch.object(video_observations, 'fit_observations', return_value=(sub_arr, rel[:total], reports)):
+                    manifest = video_observations.prepare(Path('in.mp4'), Path('pose.task'), tmp_dir)
+                for seg in manifest['segments']:
+                    sc = seg['request']['scene']
+                    seg_frames = seg['request']['duration'] * 30
+                    self.assertLessEqual(len(sc['keyframes']), 32, f'total={total}')
+                    scene.check(sc, seg_frames)
+            # Direct check on 148 and 149-frame single segments preserves endpoints and hold frame.
+            for n in (148, 149, 150):
+                cond = video_pose.scene_conditions(
+                    {'smpl_poses': arr['smpl_poses'][:n], 'native_transl': arr['native_transl'][:n]},
+                    rel[:n], [{'start_frame': 0, 'end_frame': n}], 0, n,
+                )
+                kfs = cond['scene']['keyframes']
+                self.assertLessEqual(len(kfs), 32)
+                self.assertEqual(kfs[0]['frame'], 0)
+                if n < 150:
+                    self.assertEqual(kfs[-2]['frame'], n - 1)
+                    self.assertEqual(kfs[-1]['frame'], 149)
+                else:
+                    self.assertEqual(kfs[-1]['frame'], 149)
+                scene.check(cond['scene'], 150)
+
+    def test_object_centers_returns_float64_for_integer_center_m(self):
+        static = {'id': 'b', 'center_m': [0, 1, 1], 'size_m': [1, 1, 1], 'heading_deg': 0}
+        centers = scene.object_centers(static, 30)
+        self.assertEqual(centers.dtype, np.float64)
+        self.assertEqual(centers.shape, (30, 3))
+        moving = dict(static, trajectory=[{'frame': 0, 'center_m': [0, 1, 1]}, {'frame': 29, 'center_m': [1, 2, 3]}])
+        centers_m = scene.object_centers(moving, 30)
+        self.assertEqual(centers_m.dtype, np.float64)
+        self.assertEqual(centers_m.shape, (30, 3))
+
+    def test_repair_and_top_approach_support_canonical_52x3_smpl_poses(self):
+        from g2h.human_interaction_approach import repair_top_approach
+        from g2h.human_interaction_repair import repair
+        from g2h.human_rig import load
+        from g2h.kimodo_adapter import fk
+        from scipy.spatial.transform import Rotation
+
+        # 1. _repair + personal_wrist_fit with canonical (T, 52, 3) smpl_poses.
+        rest, parents = load()
+        frames = 60
+        poses = np.zeros((frames, 52, 3))
+        poses[:, 0, 1] = -np.pi / 2
+        poses[:, 16, 2], poses[:, 17, 2] = -1.4, 1.4
+        matrices = Rotation.from_rotvec(poses.reshape(-1, 3)).as_matrix().reshape(frames, 52, 3, 3)
+        points, _ = fk(matrices, rest, parents)
+        obj = {'id': 'prop', 'asset_version': 'a' * 32, 'size_m': [2, 2, 1.2],
+               'center_m': [0, 1, 0], 'heading_deg': 0}
+        root = np.array([1.52, .915, 0])
+        data = {
+            'kind': scene.VERSION, 'objects': [obj],
+            'contacts': [{'start_frame': 24, 'end_frame': frames, 'object_id': 'prop',
+                          'joint_index': 21, 'anchor_m': [1, .25, 0], 'tolerance_m': .08}],
+            'waypoints': [{'frame': 0, 'xz_m': [1.52, 0], 'heading_deg': -90}],
+            'keyframes': [{'frame': 0, 'object_id': 'prop',
+                           'pelvis_offset_m': (root - obj['center_m']).tolist(),
+                           'heading_deg': -90, 'body_rotvecs': poses[0, 1:22].tolist()}],
+        }
+        arrays_52 = {'smpl_poses': poses.copy(), 'native_keypoints3d': points.copy(),
+                     'native_transl': np.tile(root - rest[0], (frames, 1))}
+        updated, audit = repair(arrays_52, data, rest, parents)
+        self.assertEqual(audit['version'], 'personal-wrist-fit-v1')
+        self.assertEqual(updated['smpl_poses'].shape, (frames, 52, 3))
+        self.assertLessEqual(audit['modified_frames'], frames)
+        self.assertGreater(audit['modified_frames'], 0)
+
+        # 2. repair_top_approach + repair fallback with canonical (T, 52, 3) smpl_poses.
+        # Construct an approaching wrist penetrating a table before landing on its top surface.
+        ap_frames = 40
+        ap_poses = np.zeros((ap_frames, 52, 3))
+        ap_poses[:, 17, 2] = 1.4
+        start_s = np.array([0.0, -0.5, -1.0])
+        reach_s = np.array([0.0, -0.8, -0.45])
+        reach_e = np.array([0.0, -0.9, 0.45])
+        for f in range(ap_frames):
+            t = np.clip((f - 8) / 22.0, 0.0, 1.0)
+            ap_poses[f, 16] = (1.0 - t) * start_s + t * reach_s
+            ap_poses[f, 18] = t * reach_e
+        ap_mats = Rotation.from_rotvec(ap_poses.reshape(-1, 3)).as_matrix().reshape(ap_frames, 52, 3, 3)
+        ap_pts, _ = fk(ap_mats, rest, parents)
+        ap_root = np.tile(np.array([0.0, 0.915, 0.0]), (ap_frames, 1))
+        ap_world = ap_pts - ap_pts[:, :1] + ap_root[:, None, :]
+        # Place a box whose top touches the left wrist at frame 30, and whose side blocks the incoming wrist.
+        wrist_top = ap_world[30, 20]
+        box_h = 0.24
+        table = {
+            'id': 'table',
+            'center_m': [float(wrist_top[0]), float(wrist_top[1] - box_h / 2.0), float(wrist_top[2])],
+            'size_m': [0.24, box_h, 0.24],
+            'heading_deg': 0.0,
+        }
+        ap_scene = {
+            'kind': scene.VERSION,
+            'objects': [table],
+            'waypoints': [{'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0}],
+            'keyframes': [
+                {'frame': 0, 'object_id': 'table', 'pelvis_offset_m': (ap_root[0] - table['center_m']).tolist(),
+                 'heading_deg': 0.0, 'body_rotvecs': ap_poses[0, 1:22].tolist()},
+                {'frame': 30, 'object_id': 'table', 'pelvis_offset_m': (ap_root[30] - table['center_m']).tolist(),
+                 'heading_deg': 0.0, 'body_rotvecs': ap_poses[30, 1:22].tolist()},
+            ],
+            'contacts': [{
+                'start_frame': 30, 'end_frame': ap_frames, 'object_id': 'table',
+                'joint_index': 20, 'anchor_m': [0.0, box_h / 2.0, 0.0], 'tolerance_m': 0.02,
+            }],
+        }
+        ap_arrays = {
+            'smpl_poses': ap_poses.copy(),
+            'native_keypoints3d': ap_pts.copy(),
+            'native_transl': (ap_root - rest[0]).copy(),
+        }
+        before_ap = scene.report(ap_arrays, ap_scene, rest, parents)
+        self.assertGreater(before_ap['max_skeleton_penetration_m'], scene.MAX_PENETRATION_M)
+        ap_out, ap_audit = repair_top_approach(ap_arrays, ap_scene, rest, parents)
+        self.assertIsNotNone(ap_audit)
+        self.assertEqual(ap_out['smpl_poses'].shape, (ap_frames, 52, 3))
+        self.assertTrue(scene.report(ap_out, ap_scene, rest, parents)['passed'])
+        # Also run full repair() forcing _repair to leave penetration so repair_top_approach runs inside repair().
+        with patch('g2h.human_interaction_repair._repair', side_effect=lambda a, *args, **kw: (
+            a, {'version': 'v', 'protected_frames': 0, 'protected_penetrating_frame_indices': [],
+                'penetrating_frames_before': 3, 'penetrating_frames_after': 3,
+                'max_penetration_m': before_ap['max_skeleton_penetration_m'],
+                'modified_frames': 0, 'status': 'unchanged'}, False,
+        )):
+            rep_out, rep_audit = repair(ap_arrays, ap_scene, rest, parents)
+        self.assertEqual(rep_out['smpl_poses'].shape, (ap_frames, 52, 3))
+        self.assertEqual(rep_audit['status'], 'repaired')
+        self.assertLessEqual(rep_audit['modified_frames'], ap_frames)
+        self.assertGreater(rep_audit['modified_frames'], 0)
+
+    def test_failed_carry_grip_does_not_leak_and_respects_attachments_guard(self):
+        from g2h.human_interaction_repair import repair
+        from g2h.human_rig import load
+        from g2h.kimodo_adapter import fk
+        from scipy.spatial.transform import Rotation
+
+        rest, parents = load()
+        frames = 60
+        poses = np.zeros((frames, 52, 3))
+        poses[:, 16, 2], poses[:, 17, 2] = -1.4, 1.4
+        mats = Rotation.from_rotvec(poses.reshape(-1, 3)).as_matrix().reshape(frames, 52, 3, 3)
+        pts, _ = fk(mats, rest, parents)
+        root = np.tile(np.array([0.0, 0.915, 0.0]), (frames, 1))
+        arrays = {
+            'smpl_poses': poses.reshape(frames, 156).copy(),
+            'native_keypoints3d': pts.copy(),
+            'native_transl': (root - rest[0]).copy(),
+        }
+        box = {'id': 'crate', 'center_m': [0.0, 0.98, 0.45], 'size_m': [0.46, 0.32, 0.34], 'heading_deg': 0.0}
+        # Scene with carry_grip=True, failing arrival (off by 0.5m), and 0 penetration:
+        # carry_grip.fit fails report()['passed'] and _repair makes 0 changes -> must NOT leak gripped!
+        cg_scene = {
+            'kind': scene.VERSION, 'objects': [box], 'carry_grip': True,
+            'waypoints': [
+                {'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0},
+                {'frame': 30, 'xz_m': [0.5, 0.0], 'heading_deg': 0.0, 'tolerance_m': 0.05},
+            ],
+            'keyframes': [],
+            'contacts': [
+                {'start_frame': 15, 'end_frame': 45, 'object_id': 'crate', 'joint_index': 20, 'anchor_m': [0.23, 0.0, -0.05], 'tolerance_m': 0.02},
+                {'start_frame': 15, 'end_frame': 45, 'object_id': 'crate', 'joint_index': 21, 'anchor_m': [-0.23, 0.0, -0.05], 'tolerance_m': 0.02},
+            ],
+        }
+        scene.check(cg_scene, frames)
+        out, audit = repair(arrays, cg_scene, rest, parents)
+        self.assertIs(out, arrays)
+        self.assertEqual(audit['status'], 'unchanged')
+        self.assertEqual(audit['modified_frames'], 0)
+
+        # Scene with both carry_grip=True and attachments must NOT invoke carry_grip.fit.
+        att_scene = dict(cg_scene, attachments=[{
+            'object_id': 'crate', 'start_frame': 15, 'end_frame': 45, 'mode': 'co_carry',
+            'joints': [20, 21], 'anchors_m': [[0.23, 0.0, -0.05], [-0.23, 0.0, -0.05]],
+        }])
+        with patch('g2h.carry_grip.fit', side_effect=AssertionError('must skip carry_grip when attachments exist')):
+            out_att, audit_att = repair(arrays, att_scene, rest, parents)
+        self.assertIs(out_att, arrays)
+        self.assertEqual(audit_att['status'], 'unchanged')
+
+    def test_repair_protects_waypoint_arrivals_and_rejects_arrival_regression(self):
+        from g2h.human_interaction_repair import repair
+
+        rest = np.zeros((52, 3))
+        rest[20] = [1.0, 0.0, 0.0]
+        parents = np.array([-1] + [0] * 51)
+        frames = 40
+        # Obstacle sits directly on the pelvis at frame 25 (depth 0.08m), while waypoint arrival at frame 25
+        # has tight tolerance 0.025m (err=0.000m). Moving pelvis horizontally to clear would violate arrival!
+        data = {
+            'kind': scene.VERSION,
+            'objects': [{
+                'id': 'pillar', 'center_m': [0.0, 0.915, 0.0], 'size_m': [0.16, 1.83, 0.16], 'heading_deg': 0.0,
+                'trajectory': [
+                    {'frame': 0, 'center_m': [0.0, 0.915, 2.0]},
+                    {'frame': 24, 'center_m': [0.0, 0.915, 2.0]},
+                    {'frame': 25, 'center_m': [0.0, 0.915, 0.0]},
+                    {'frame': 26, 'center_m': [0.0, 0.915, 2.0]},
+                ],
+            }],
+            'waypoints': [
+                {'frame': 0, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0},
+                {'frame': 25, 'xz_m': [0.0, 0.0], 'heading_deg': 0.0, 'tolerance_m': 0.025, 'through_frame': 27},
+            ],
+            'keyframes': [],
+            'contacts': [],
+        }
+        # Note trajectory must start at center_m.
+        data['objects'][0]['center_m'] = [0.0, 0.915, 2.0]
+        scene.check(data, frames)
+        arrays = {
+            'native_keypoints3d': np.tile(rest, (frames, 1, 1)),
+            'native_transl': np.tile([0.0, 0.915, 0.0], (frames, 1)),
+            'smpl_poses': np.zeros((frames, 156)),
+        }
+        before = scene.report(arrays, data, rest, parents)
+        self.assertTrue(before['arrivals'][0]['passed'])
+        self.assertGreater(before['max_skeleton_penetration_m'], scene.MAX_PENETRATION_M)
+        updated, _ = repair(arrays, data, rest, parents)
+        after = scene.report(updated, data, rest, parents)
+        self.assertTrue(after['arrivals'][0]['passed'], after['arrivals'])
+        self.assertLessEqual(after['arrivals'][0]['error_m'], 0.025)
+        # Clear arrival hold frames [26, 27] must remain bitwise protected.
+        np.testing.assert_array_equal(updated['native_transl'][26:28], arrays['native_transl'][26:28])
+
 
 if __name__ == '__main__':
     unittest.main()

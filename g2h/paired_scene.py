@@ -7,6 +7,22 @@ from .human_rig import load
 from .kimodo_adapter import fk
 
 
+_MAX_ROTVEC = 3.141592
+
+
+def _round_rotvecs(rows):
+    out = []
+    for row in rows:
+        vec = np.asarray(row, dtype=float)
+        if np.linalg.norm(vec) > np.pi:
+            vec = Rotation.from_rotvec(vec).as_rotvec()
+        out.append([
+            max(-_MAX_ROTVEC, min(_MAX_ROTVEC, round(float(v), 6))) if v else 0
+            for v in vec
+        ])
+    return out
+
+
 def _arms_down_rotvecs():
     rotvecs = np.zeros((21, 3))
     rotvecs[15, 2] = -1.4
@@ -79,7 +95,7 @@ def interaction_plans(kind, frames, x=0., z=0., box_size_m=None, to_xz_m=None, a
         yaw = Rotation.from_euler('y',heading,degrees=True)
         root = np.array([float(x),.92,float(z)+side*standoff])
         arms = [(20,16,18),(21,17,19)] if carrying else [(21,17,19)]
-        ax = min(.23, max(.01, float(size[0]/2) - .02))
+        ax = min(.23, float(size[0]/2), max(.01, float(size[0]/2) - .02))
         anchors = {joint: ([(-side if joint==20 else side)*ax,float(size[1]/2),float(side*size[2]/2)]
                            if carrying else [0.,0.,side*.005]) for joint,_,_ in arms}
         def root_at(t):
@@ -120,7 +136,7 @@ def interaction_plans(kind, frames, x=0., z=0., box_size_m=None, to_xz_m=None, a
                 if error > .018:
                     raise ValueError('共享接触点超出手臂可达范围')
             keys.append(dict(frame=t,object_id=prop_id,pelvis_offset_m=(pelvis-center-displacement(t)).tolist(),
-                             heading_deg=heading,body_rotvecs=[[round(float(v),6) if v else 0 for v in row] for row in angles[1:22]]))
+                             heading_deg=heading,body_rotvecs=_round_rotvecs(angles[1:22])))
         p_end_xz = root_at(frames-1)[[0,2]]
         p_end = np.array([p_end_xz[0], .915, p_end_xz[1]])
         keys.append(dict(frame=frames-1,object_id=prop_id,pelvis_offset_m=(p_end-center-displacement(frames-1)).tolist(),
@@ -144,24 +160,61 @@ def contact_report(kind, plans, joints):
     if len(plans) != 2 or len(joints) != 2:
         raise ValueError('双人场景需要两个角色')
     a,b = (np.asarray(track,float) for track in joints)
-    if a.shape != b.shape or a.ndim != 3 or a.shape[1:] != (52,3):
+    if a.shape != b.shape or a.ndim != 3 or a.shape[1:] != (52,3) or a.shape[0] < 1:
         raise ValueError('两个角色必须使用相同帧数和骨架')
     if not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError('双人骨架包含无效坐标')
+    frames = len(a)
     windows = []
     for idx,(plan,track) in enumerate(zip(plans,(a,b))):
-        obj = plan['objects'][0]
-        centers = object_centers(obj,len(track))
-        for c in plan['contacts']:
+        contacts = plan.get('contacts', ())
+        if not contacts:
+            continue
+        objs = plan.get('objects', ())
+        obj_map = {o['id']: o for o in objs}
+        for c in contacts:
+            obj_id = c.get('object_id')
+            if obj_id is not None:
+                if obj_id not in obj_map:
+                    raise ValueError(f'接触物体不存在：{obj_id}')
+                obj = obj_map[obj_id]
+            else:
+                if not objs:
+                    raise ValueError('缺少场景物体定义')
+                obj = objs[0]
             start,end = c['start_frame'],c['end_frame']
-            distal = track[start:end,c['joint_index']]
-            distances = np.linalg.norm(distal-centers[start:end]-c['anchor_m'],axis=1)
-            windows.append(dict(actor=idx+1,joint=c['joint_index'],start_frame=start,end_frame=end,
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= frames:
+                raise ValueError('接触时间窗超出动作帧数范围')
+            joint = c['joint_index']
+            if type(joint) is not int or not 0 <= joint < 52:
+                raise ValueError('无效的接触关节编号')
+            centers = object_centers(obj,frames)
+            anchor_world = Rotation.from_euler('y', obj['heading_deg'], degrees=True).apply(c['anchor_m'])
+            distal = track[start:end,joint]
+            distances = np.linalg.norm(distal-centers[start:end]-anchor_world,axis=1)
+            windows.append(dict(actor=idx+1,joint=joint,start_frame=start,end_frame=end,
                                 maximum_m=float(distances.max()),passed=bool(np.all(distances<=c['tolerance_m']))))
     result = dict(contacts=windows,passed=all(w['passed'] for w in windows))
     if kind == 'handshake':
-        start,end = windows[0]['start_frame'],windows[0]['end_frame']
-        distance = np.linalg.norm(a[start:end,21]-b[start:end,21],axis=1)
-        result['wrist_gap_max_m'] = float(distance.max())
-        result['passed'] &= result['wrist_gap_max_m'] <= .075
+        if not windows:
+            result['passed'] = False
+        else:
+            a_wins = [w for w in windows if w['actor'] == 1]
+            b_wins = [w for w in windows if w['actor'] == 2]
+            overlaps = []
+            for wa in a_wins:
+                for wb in b_wins:
+                    s = max(wa['start_frame'], wb['start_frame'])
+                    e = min(wa['end_frame'], wb['end_frame'])
+                    if s < e:
+                        overlaps.append((s, e, wa['joint'], wb['joint']))
+            if overlaps:
+                gap = max(
+                    float(np.linalg.norm(a[s:e, ja] - b[s:e, jb], axis=1).max())
+                    for s, e, ja, jb in overlaps
+                )
+                result['wrist_gap_max_m'] = gap
+                result['passed'] &= gap <= .075
+            else:
+                result['passed'] = False
     return result

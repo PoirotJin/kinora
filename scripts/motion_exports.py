@@ -2,6 +2,7 @@
 import io
 import json
 import math
+from pathlib import Path
 import re
 import sqlite3
 import warnings
@@ -172,10 +173,16 @@ def export_one(service,user,mid,format='npz', *, max_bytes=None):
         elif parents is None:
             parents = default_parents
     else:
-        rig = service.root/'third_party/HY-Motion-1.0/retargeting/smplh'
         cache = getattr(service.legacy, 'preview_cache', None)
         if cache is not None:
-            rig = cache.assets
+            rig = Path(cache.assets)
+        else:
+            legacy_rig = service.root/'third_party/HY-Motion-1.0/retargeting/smplh'
+            if (legacy_rig/'kintree.bin').is_file() and (legacy_rig/'j_template.bin').is_file():
+                rig = legacy_rig
+            else:
+                from g2h.human_rig import ASSETS
+                rig = ASSETS
         try:
             if parents is None:
                 parents = np.fromfile(rig/'kintree.bin', dtype=np.int32)

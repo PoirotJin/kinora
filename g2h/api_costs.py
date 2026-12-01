@@ -143,17 +143,23 @@ def topic_efficiency(rows, root, truncated=False):
                         if item.get('topic_id')==topic and item.get('source',{}).get('run_id')==key:ids.add(item['id'])
                 if not found:
                     group['output_unknown']=True;continue
-                with closing(read_db(root/'topics'/topic/'index.sqlite3')) as motions, closing(read_db(root/'review/reviews.sqlite3')) as reviews:
-                    has_removed=reviews.execute("SELECT 1 FROM sqlite_master WHERE name='removed'").fetchone()
-                    def short_id(number):
-                        text=""
-                        while number:
-                            number,digit=divmod(number,36);text="0123456789abcdefghijklmnopqrstuvwxyz"[digit]+text
-                        return "m"+text.rjust(8,"0")
+                def short_id(number):
+                    text=""
+                    while number:
+                        number,digit=divmod(number,36);text="0123456789abcdefghijklmnopqrstuvwxyz"[digit]+text
+                    return "m"+text.rjust(8,"0")
+                index_path=root/'topics'/topic/'index.sqlite3'
+                motions=None;reviews=None
+                try:
+                    reviews=read_db(root/'review/reviews.sqlite3')
+                    if index_path.is_file():
+                        motions=read_db(index_path)
+                    has_removed=bool(reviews.execute("SELECT 1 FROM sqlite_master WHERE name='removed'").fetchone())
                     for identity in ids:
                         existing=catalog.execute('SELECT item FROM prompts WHERE id=? AND topic=?',(identity,topic)).fetchone()
                         if not existing or json.loads(existing[0]).get('source',{}).get('run_id')!=key:continue
                         group['texts']+=1
+                        if motions is None:continue
                         links=catalog.execute('SELECT number,task_id FROM motion_links WHERE text_id=?',(identity,)).fetchall()
                         for number,task in links:
                             if not motions.execute('SELECT 1 FROM records WHERE id=?',(task,)).fetchone():continue
@@ -161,6 +167,9 @@ def topic_efficiency(rows, root, truncated=False):
                             review=reviews.execute('SELECT status FROM latest WHERE motion_id=?',(short_id(number),)).fetchone()
                             removed=has_removed and reviews.execute('SELECT 1 FROM removed WHERE motion_id=?',(short_id(number),)).fetchone()
                             if review and review[0]=='accepted' and not removed:group['accepted']+=1
+                finally:
+                    if reviews is not None:reviews.close()
+                    if motions is not None:motions.close()
             for group in aggregates.values():
                 valid=not(group['unknown'] or group['output_unknown'] or group['window_partial'])
                 group['per_unit']={name:({c:v/group[name] for c,v in group['currencies'].items()} if valid and group[name] else None) for name in ('texts','motions','accepted')}

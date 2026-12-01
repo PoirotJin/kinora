@@ -23,8 +23,18 @@ def source_scene(record):
 
 
 class MotionStore:
-    def __init__(self, root): self.root=root
+    def __init__(self, root, owner=None):
+        self.root = root
+        self.owner = owner
     def detail(self, mid):
+        if mid.startswith('mimp'):
+            from gadget_imports import Imports
+            info = Imports(self.root).get(mid)
+            return {'location': {'sha256': info['sha256']}}
+        if mid.startswith('ma_') and self.owner:
+            from g2h.motion_assets import MotionAssets
+            meta = MotionAssets(self.root).get(self.owner, mid)
+            return {'location': {'sha256': meta['sha256']}}
         from g2h.farm_index import motion_number, motion_info
         with closing(sqlite3.connect('file:'+str(self.root/'prompts.sqlite3')+'?mode=ro',uri=True)) as db:
             row=db.execute('SELECT number,task_id,text_id,topic,seed FROM motion_links WHERE number=?',(motion_number(mid),)).fetchone()
@@ -34,7 +44,7 @@ class MotionStore:
 
 def submit_retry(queue, row, value, user):
     try:
-        queue.submit(value,user,MotionStore(queue.root),handoff_from=row['id'])
+        queue.submit(value,user,MotionStore(queue.root, owner=user['username']),handoff_from=row['id'])
         return True
     except PermissionError as exc:
         if '队列已满' not in str(exc):raise
@@ -162,9 +172,6 @@ def retry_robot(queue, row, report):
         if previous['motion_id']!=row['motion_id']:break
         attempt+=1;ancestor=json.loads(previous['execution']).get('parent_job_id')
     reason=message(report)
-    from retarget_cache import engine_for
-    if engine_for(queue.root,row['motion_id'],row['robot'])=='retarget_engine_upright_v4.py':
-        queue.update(row['id'],status='failed',message=reason+'；该研究批次使用固定版本求解器，不能调整朝向权重重试');return
     if attempt>=3:
         queue.update(row['id'],status='failed',message=reason+'；3 次转换后仍不符，重试已停止');return
     import hashlib

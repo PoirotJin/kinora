@@ -2,7 +2,9 @@
 import argparse,hashlib,json,re,tempfile,zipfile
 from pathlib import Path
 from release_gate import inspect
-EXCLUDE={'.git','.venv','.retarget-venv','.kimodo-venv','.vendor','__pycache__','runtime','ckpts','node_modules'}
+EXCLUDE={'.git','.venv','.retarget-venv','.kimodo-venv','.vendor','__pycache__','.pytest_cache','.DS_Store','runtime','ckpts','node_modules'}
+EXCLUDE_TOP={'tools'}
+EXCLUDE_SUFFIXES={'.pyc','.pyo'}
 ALLOWED={'.py','.js','.cjs','.css','.html','.json','.md','.txt','.toml','.rs','.xml','.urdf','.sh','.woff2','.yml','.yaml','.conf','.service','.timer','.applescript'}
 NAMES={'LICENSE','NOTICE','THIRD_PARTY_LICENSES','VERSION','.gitignore'}
 SECRETS=[rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',rb'\b(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{25,}',rb'\bsk-[A-Za-z0-9_-]{24,}']
@@ -15,7 +17,7 @@ def build(source,output):
     payload={}
     for p in sorted(source.rglob('*')):
         rel=p.relative_to(source);name=rel.as_posix()
-        if not p.is_file() or any(part in EXCLUDE or part.startswith('._') for part in rel.parts):continue
+        if not p.is_file() or any(part in EXCLUDE or part.startswith('._') for part in rel.parts) or (rel.parts and rel.parts[0] in EXCLUDE_TOP) or p.suffix in EXCLUDE_SUFFIXES:continue
         if rel.parts and rel.parts[0] == 'desktop':raise ValueError('Desktop client files must not be included in server archive: '+name)
         if p.is_symlink():raise ValueError('Unexpected source symlink: '+name)
         if name in external or name=='SOURCE_MANIFEST.json' or name.startswith('web/review/robot/'):continue
@@ -35,7 +37,7 @@ def build(source,output):
         match=re.search(r"""^VERSION\s*=\s*['"]([^'"]+)['"]""",build_gadget_file.read_text(),re.M)
         if match:gadget_version=match.group(1)
     manifest={'version':version,'gadget_version':gadget_version,'scope':'Full server code; external model weights/rig meshes and runtime data are not bundled','sha256':{n:hashlib.sha256(b).hexdigest() for n,b in payload.items()}}
-    raw=(json.dumps(manifest,indent=2,sort_keys=True)+'\n').encode();(source/'SOURCE_MANIFEST.json').write_bytes(raw);payload['SOURCE_MANIFEST.json']=raw
+    raw=(json.dumps(manifest,indent=2,sort_keys=True)+'\n').encode();payload['SOURCE_MANIFEST.json']=raw
     output.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix='.kinora-package-') as directory:
         staged = Path(directory) / output.name

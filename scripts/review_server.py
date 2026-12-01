@@ -46,6 +46,41 @@ def download_path_allowed(path):
     return path in DOWNLOAD_PATHS or any(pattern.fullmatch(path) for pattern in DOWNLOAD_PATTERNS)
 
 
+def download_content_type(name):
+    lower = str(name).lower()
+    if lower.endswith('.zip'):
+        return 'application/zip'
+    if lower.endswith(('.tar.gz', '.tgz')):
+        return 'application/gzip'
+    if lower.endswith('.dmg'):
+        return 'application/x-apple-diskimage'
+    if lower.endswith('.deb'):
+        return 'application/vnd.debian.binary-package'
+    if lower.endswith('.msi'):
+        return 'application/x-msi'
+    if lower.endswith('.exe'):
+        return 'application/vnd.microsoft.portable-executable'
+    return 'application/octet-stream'
+
+
+def session_cookie(headers, name='mf_session'):
+    raw_list = headers.get_all('Cookie') if hasattr(headers, 'get_all') else [headers.get('Cookie', '')]
+    for raw in raw_list or ():
+        if not raw:
+            continue
+        for part in raw.split(';'):
+            if '=' not in part:
+                continue
+            key, value = part.split('=', 1)
+            if key.strip() == name:
+                value = value.strip()
+                if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+                    value = value[1:-1]
+                if value:
+                    return value
+    return ''
+
+
 def resolve_preview_assets(project=PROJECT, preview_assets=None):
     if preview_assets is not None:
         return Path(preview_assets)
@@ -103,7 +138,7 @@ def validate_review(value):
 
 class Store:
     def __init__(self,root,config,assets):
-        self.root,self.config,self.assets=Path(root),Path(config),Path(assets)
+        self.root,self.config,self.assets=Path(root).resolve(),Path(config).resolve(),Path(assets).resolve()
         self.review_dir=self.root/'review'
         self.review_dir.mkdir(parents=True,exist_ok=True)
         from review_preview import PreviewCache
@@ -138,7 +173,14 @@ class Store:
         return db
 
     def catalog(self):
-        return sqlite3.connect((self.root/'prompts.sqlite3').resolve().as_uri()+'?mode=ro',uri=True,timeout=10)
+        path=(self.root/'prompts.sqlite3').resolve()
+        if not path.is_file():
+            db=sqlite3.connect(':memory:')
+            db.execute('CREATE TABLE prompts(id TEXT PRIMARY KEY, topic TEXT, item TEXT)')
+            from g2h.farm_index import initialize
+            initialize(db)
+            return db
+        return sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=10)
 
     def topics(self):
         from review_custom import visible_topics
@@ -341,6 +383,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,fmt,*args):
         pass # Do not log access tokens or review text.
 
+    def _send_security_headers(self):
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+        if getattr(self.server,'secure',False):
+            self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
+
     def send(self,status,data,content_type='application/json; charset=utf-8',cookie=None,attachment=None,content_sha256=None):
         raw=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if not isinstance(data,bytes) else data
         self.send_response(status)
@@ -353,12 +403,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Disposition','attachment; filename="'+attachment+'"')
         if cookie is not None:
             self.send_header('Set-Cookie',cookie)
-        self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('X-Frame-Options','DENY')
-        self.send_header('Referrer-Policy','no-referrer')
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
-        if getattr(self.server,'secure',False):
-            self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
+        self._send_security_headers()
         try:
             self.end_headers()
             self.wfile.write(raw)
@@ -379,11 +424,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(value,dict): raise ValueError('请求格式不正确')
         return value
 
-    def download(self,path):
+    def download(self,path,content_type=None):
         with path.open('rb') as stream:
-            return self.download_stream(stream,path.name)
+            return self.download_stream(stream,path.name,content_type)
 
-    def download_stream(self,stream,name):
+    def download_stream(self,stream,name,content_type=None):
         size=os.fstat(stream.fileno()).st_size
         start,end=0,size-1
         requested=self.headers.get('Range')
@@ -397,13 +442,13 @@ class Handler(BaseHTTPRequestHandler):
         stream.seek(start)
         remaining = max(0, end - start + 1)
         self.send_response(206 if requested else 200)
-        self.send_header('Content-Type','application/zip')
+        self.send_header('Content-Type',content_type or download_content_type(name))
         self.send_header('Content-Length',str(remaining))
         self.send_header('Accept-Ranges','bytes')
         if requested:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
         self.send_header('Content-Disposition','attachment; filename="'+name+'"')
         self.send_header('Cache-Control','no-store')
-        self.send_header('X-Content-Type-Options','nosniff')
+        self._send_security_headers()
         deadline = time.monotonic() + self.download_timeout
         try:
             self.end_headers()
@@ -481,10 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(403,{'error':'Cross-origin request denied'})
             if write and (self.headers.get('X-MotionFarm-Request')!='1' or self.headers.get('Content-Type','').split(';')[0]!='application/json'):
                 return self.send(403,{'error':'请求验证失败，请刷新页面'})
-            cookies=SimpleCookie()
-            try: cookies.load(self.headers.get('Cookie',''))
-            except Exception: pass
-            token=cookies['mf_session'].value if 'mf_session' in cookies else ''
+            token=session_cookie(self.headers)
             auth=self.server.auth
             if path in ('/api/auth/login','/api/admin/login') and write:
                 value=self.body()
@@ -515,10 +557,10 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     return handle(self,parsed,write,user)
                 except KeyError as exc:
-                    if path.startswith('/api/harness/video-motion/'):
-                        return self.send(404,{'error':exc.args[0] if exc.args else str(exc)})
+                    if not write and path.startswith(('/api/harness/video-motion/','/api/harness/tasks/')):
+                        return self.send(404,{'error':str(exc.args[0]) if exc.args else str(exc)})
                     raise
-            motion_access_match=re.fullmatch(r'/api/motions/(m[0-9a-z]{8,})(?:/(?:preview(?:\.bin)?|thumbnail|review|review-history|tags|presence))?',path)
+            motion_access_match=re.fullmatch(r'/api/motions/(m[0-9a-z]{8,}|ma_[0-9a-f]{32})(?:/(?:preview(?:\.bin)?|thumbnail|review|review-history|tags|presence))?',path)
             if motion_access_match:require_motion_access(self.server.store,motion_access_match[1],user)
             if path in ('/api/research/assessment','/api/research/active-queue') and not write:
                 import review_assessment as assessment
@@ -555,8 +597,12 @@ class Handler(BaseHTTPRequestHandler):
                 from review_gadget import handle_keys
                 return handle_keys(self,path,write,user)
             if path=='/api/research/preview' and not write:
+                mid=parse_qs(parsed.query).get('id',[''])[0]
+                if mid.startswith('ma_'):
+                    from review_research import managed_view
+                    return self.send(200,managed_view(self.server.store,mid,user,'json'))
                 from gadget_library import detail
-                mid=parse_qs(parsed.query).get('id',[''])[0];detail(self.server.store,mid,user)
+                detail(self.server.store,mid,user)
                 if mid.startswith('mimp'):
                     from review_research import imported_view
                     return self.send(200,imported_view(self.server.store,mid,user,'json'))
@@ -632,7 +678,11 @@ class Handler(BaseHTTPRequestHandler):
                 result=self.server.storage.launch(self.body()) if path.endswith('/package') else self.server.storage.configure(self.body())
                 return self.send(202,result)
             if path=='/api/storage/download' and not write:
-                return self.download(self.server.storage.download(parse_qs(parsed.query).get('id',[''])[0]))
+                try:
+                    archive=self.server.storage.download(parse_qs(parsed.query).get('id',[''])[0])
+                except RuntimeError as exc:
+                    return self.send(503,{'error':str(exc)})
+                return self.download(archive)
             if path=='/api/storage/archive' and not write:
                 query=parse_qs(parsed.query);topic=query.get('topic',[''])[0];number=int(query.get('shard',['-1'])[0])
                 if topic not in {t['id'] for t in self.server.store.topics()} or number<0:raise ValueError('无效分包')
@@ -801,12 +851,16 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(store.reviews()) as db:
                     rows=db.execute('SELECT event_id,body FROM events WHERE event_id>? ORDER BY event_id LIMIT 101',(after,)).fetchall()
                 return self.send(200,{'events':[dict(event_id=r[0],**json.loads(r[1])) for r in rows[:100]],'next_after':rows[99][0] if len(rows)>100 else None})
-            match=re.fullmatch(r'/api/motions/(m[0-9a-z]{8,})(/preview|/preview\.bin|/thumbnail)?',path)
+            match=re.fullmatch(r'/api/motions/(m[0-9a-z]{8,}|ma_[0-9a-f]{32})(/preview|/preview\.bin|/thumbnail)?',path)
             if match:
                 if match[1].startswith('mimp'):
                     from review_research import imported_view
                     mode={'/preview':'json','/preview.bin':'binary','/thumbnail':'thumbnail',None:'detail'}[match[2]]
                     return self.send(200,imported_view(store,match[1],user,mode),'application/vnd.motionfarm.preview' if mode=='binary' else 'application/json; charset=utf-8')
+                if match[1].startswith('ma_'):
+                    from review_research import managed_view
+                    mode={'/preview':'json','/preview.bin':'binary','/thumbnail':'thumbnail',None:'detail'}[match[2]]
+                    return self.send(200,managed_view(store,match[1],user,mode),'application/vnd.motionfarm.preview' if mode=='binary' else 'application/json; charset=utf-8')
                 if match[2]=='/thumbnail':
                     return self.send(200,store.preview(match[1],'thumbnail'))
                 if match[2]=='/preview.bin':return self.send(200,store.preview(match[1],'binary'),'application/vnd.motionfarm.preview')
@@ -822,10 +876,17 @@ class Handler(BaseHTTPRequestHandler):
         except AccountBlocked as exc:self.send(403,{'error':str(exc)})
         except Forbidden as exc:self.send(403,{'error':str(exc)})
         except Removed as exc:self.send(404,{'error':str(exc)})
-        except PermissionError as exc: self.send(429,{'error':str(exc)})
+        except PermissionError as exc:
+            if exc.errno is not None:
+                self.send(503,{'error':'读取或保存失败，请重试；持续失败时检查服务器日志和磁盘。'})
+            elif type(exc).__name__=='QuotaExceeded' or any(token in str(exc) for token in ('频繁','繁忙','队列已满','每分钟最多')):
+                self.send(429,{'error':str(exc)})
+            else:
+                self.send(403,{'error':str(exc)})
         except CalibrationConflict as exc:self.send(409,{'error':str(exc),'current':getattr(exc,'current',None)})
         except Conflict as exc: self.send(409,{'error':str(exc)})
-        except (ValueError,KeyError,TypeError) as exc: self.send(400,{'error':str(exc)})
+        except (ValueError,KeyError,TypeError) as exc:
+            self.send(400,{'error':str(exc.args[0]) if isinstance(exc,KeyError) and exc.args else str(exc)})
         except TimeoutError:
             self.close_connection=True
             self.send(408,{'error':'请求读取超时，请重试'})
@@ -852,6 +913,8 @@ class Server(ThreadingHTTPServer):
         downloads.slots = threading.BoundedSemaphore(4)
         for name in ('store','web','auth','secure','origins','behind_proxy','storage','retarget'):
             setattr(downloads,name,getattr(self,name))
+        if getattr(self,'tls_context',None) is not None:
+            downloads.tls_context=self.tls_context
         downloads.download_only = True
         return downloads
 
@@ -907,7 +970,12 @@ def main():
     parser.add_argument('--download-port',type=int,default=0,help='Separate loopback listener for authenticated downloads')
     parser.add_argument('--preview-assets',type=Path,help='Override skeleton preview assets directory')
     args=parser.parse_args()
-    if args.behind_proxy and (not ipaddress.ip_address(args.host).is_loopback or not args.origins or any(not x.strip().startswith('https://') for x in args.origins.split(','))):
+    args.root=args.root.resolve()
+    try:
+        behind_proxy_ok=args.host=='localhost' or ipaddress.ip_address(args.host).is_loopback
+    except ValueError:
+        behind_proxy_ok=False
+    if args.behind_proxy and (not behind_proxy_ok or not args.origins or any(not x.strip().startswith('https://') for x in args.origins.split(','))):
         parser.error('--behind-proxy requires a loopback host and explicit HTTPS origins')
     store=Store(args.root,PROJECT/'data/farm/topics.json',resolve_preview_assets(PROJECT,args.preview_assets))
     try:
@@ -921,7 +989,7 @@ def main():
     server.behind_proxy=args.behind_proxy
     origins=[item.strip().rstrip('/') for item in args.origins.split(',') if item.strip()]
     if not origins:
-        origins=default_origins(args.host,args.port,server.secure)
+        origins=default_origins(args.host,server.server_address[1],server.secure)
     server.origins=set(origins)
     if args.tls_cert:
         context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -949,7 +1017,7 @@ def main():
     if args.download_port:
         downloads=server.download_listener(args.download_port)
         threading.Thread(target=downloads.serve_forever,daemon=True).start()
-    print('kinora Review listening on %s://%s:%s (account login)'%('https' if server.secure else 'http',args.host,args.port),flush=True)
+    print('kinora Review listening on %s://%s:%s (account login)'%('https' if server.secure else 'http',args.host,server.server_address[1]),flush=True)
     try: server.serve_forever(poll_interval=.5)
     except KeyboardInterrupt: pass
     finally:

@@ -29,11 +29,8 @@ def main():
     if os.environ.get('KINORA_DISABLE_FAST_RETARGET') != '1':
         try:
             _exec=json.loads(row['execution'] or '{}')
-            from retarget_parameters import validate as validate_params
-            from retarget_cache import has_fast_engine
-            if (not _exec.get('preset') and not _exec.get('parent_job_id')
-                    and _exec.get('parameters',{}) == validate_params({})
-                    and has_fast_engine()):
+            from retarget_cache import _can_use_fast_engine, has_fast_engine
+            if _can_use_fast_engine(_exec) and has_fast_engine(interpreter=sys.executable):
                 use_fast=True
         except Exception:
             use_fast=False

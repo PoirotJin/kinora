@@ -559,4 +559,77 @@ class GadgetTests(unittest.TestCase):
         })
         self.assertEqual(len(imported['candidates']), 1)
 
+    def test_long_120s_motion_source_import_and_capabilities(self):
+        import base64
+        from gadget_capabilities import capabilities
+        from gadget_imports import validate_npz
+        import MotionFarm as farm
+
+        with patch.dict('os.environ', {'MOTIONFARM_GENERATOR_MODEL': 'Kimodo-SOMA-RP-v1.2'}):
+            caps = capabilities()
+            kimodo = next(m for m in caps['models'] if m['id'] == 'Kimodo-SOMA-RP-v1.2')
+            self.assertEqual(kimodo['duration_max_seconds'], 120)
+
+        db = farm.catalog(self.root)
+        long_mid = register_motion(db, 'a'*64, 'walking', 'task_long_900', 44)
+        db.close()
+        T = 900
+        m900 = dict(
+            fps=np.array(30, dtype=np.int32),
+            native_keypoints3d=np.zeros((T, 52, 3), dtype=np.float32),
+            native_transl=np.zeros((T, 3), dtype=np.float32),
+            smpl_poses=np.zeros((T, 156), dtype=np.float32),
+        )
+        with CollectionStore(self.root / 'topics/walking') as store:
+            with store.db:
+                store.db.execute('INSERT INTO tasks(id,spec) VALUES(?,?)', ('task_long_900', '{}'))
+            store.append({'id': 'task_long_900', 'motion': m900})
+        raw900 = self.call('source?id=' + long_mid, binary=True)
+        self.assertEqual(validate_npz(raw900)['native_transl'].shape, (T, 3))
+        imported = self.call('import', {'id': '9'*32, 'text': '30s walk', 'npz_base64': base64.b64encode(raw900).decode()})
+        self.assertEqual(self.call('motion?id=' + imported['motion_id'])['duration'], 30.0)
+        task = self.call('harness_create', {'request_id': 'long_src_task_1', 'goal': 'edit 30s', 'source_motion_id': long_mid})
+        self.assertIn('id', task)
+
+    def test_personal_ma_asset_retarget_and_owner_isolation(self):
+        from g2h.motion_assets import MotionAssets
+
+        arrays = dict(
+            fps=np.array(30, dtype=np.int32),
+            native_keypoints3d=np.zeros((12, 52, 3), dtype=np.float32),
+            native_transl=np.zeros((12, 3), dtype=np.float32),
+            smpl_poses=np.zeros((12, 156), dtype=np.float32),
+        )
+        asset = MotionAssets(self.root).register('alice', arrays, description='personal clip')
+        mid = asset['motion_id']
+        job = self.call('retarget', {'id': '7'*32, 'motion_id': mid, 'robot': 'unitree_g1_23dof'})
+        self.assertEqual(job['motion_id'], mid)
+        self.assertEqual(job['status'], 'queued')
+        rep = self.call('report?id=' + mid)
+        self.assertEqual(rep['motion_id'], mid)
+        bob_key = Keys(self.root).create('bob', {'scopes': ['read', 'retarget']})['key']
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.call('retarget', {'id': '8'*32, 'motion_id': mid, 'robot': 'unitree_g1_23dof'}, key=bob_key)
+        self.assertIn(denied.exception.code, (400, 403))
+        with self.assertRaises(urllib.error.HTTPError) as denied_rep:
+            self.call('report?id=' + mid, key=bob_key)
+        self.assertEqual(denied_rep.exception.code, 403)
+
+    def test_harness_create_validates_selection_and_budget_caps(self):
+        from g2h.motion_assets import MotionAssets
+
+        arrays = dict(
+            fps=np.array(30, dtype=np.int32),
+            native_keypoints3d=np.zeros((12, 52, 3), dtype=np.float32),
+            native_transl=np.zeros((12, 3), dtype=np.float32),
+            smpl_poses=np.zeros((12, 156), dtype=np.float32),
+        )
+        asset = MotionAssets(self.root).register('alice', arrays, description='personal clip')
+        with self.assertRaises(urllib.error.HTTPError) as bad_sel:
+            self.call('harness_create', {'request_id': 'bad_sel_0001', 'goal': 'edit', 'source_motion_id': asset['motion_id'], 'selection': 'not-a-dict'})
+        self.assertEqual(bad_sel.exception.code, 400)
+        with self.assertRaises(urllib.error.HTTPError) as bad_bud:
+            self.call('harness_create', {'request_id': 'bad_bud_0001', 'goal': 'edit', 'budget': {'max_attempts': 1000, 'max_cost_usd': 100000}})
+        self.assertEqual(bad_bud.exception.code, 400)
+
 if __name__=='__main__':unittest.main()

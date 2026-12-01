@@ -104,6 +104,7 @@ class Storage:
         return {'job_id':job_id}
 
     def automatic(self,items,data):
+        if not (self.root/'prompts.sqlite3').is_file() or not (self.root/'review/reviews.sqlite3').is_file():return
         with closing(self.db()) as db:
             if db.execute("SELECT 1 FROM jobs WHERE status='running'").fetchone():return
         days=0 if data['total']>=770_000_000_000 else self.age()
@@ -134,21 +135,36 @@ class Storage:
 
     def start(self):
         def loop():
+            hot_done=False
+            cold_done=self.cold_reconciler is None
             while not self.stop.is_set():
                 complete=False
                 try:
-                    self.recover();complete=self.reconciler.step(seconds=.25,max_entries=8000)
+                    self.recover()
+                    if not hot_done:
+                        hot_done=self.reconciler.step(seconds=.25,max_entries=8000)
                     data=capacity_status(self.root,initialize=False)
                     if self.cold_reconciler:
                         cold_root(self.root)  # fail closed if the data disk is unmounted
-                        cold_complete=self.cold_reconciler.step(seconds=.25,max_entries=8000)
-                        complete=complete and cold_complete
+                        if not cold_done:
+                            cold_done=self.cold_reconciler.step(seconds=.25,max_entries=8000)
                         data['cold_tier']=capacity_status(self.cold,initialize=False)
+                    complete=hot_done and cold_done
                     items=self.inventory() if complete else self.snapshot.get('items',[])
                     self.snapshot=dict(usage=data,items=items,error=None,reconciling=not complete)
-                    if complete and time.time()-self.last_auto>300:
-                        self.last_auto=time.time();self.automatic(items,data)
-                except Exception as exc:self.snapshot=dict(error='存储检测异常：'+str(exc),usage=None,items=[])
+                    if complete:
+                        hot_done=False
+                        cold_done=self.cold_reconciler is None
+                        if time.time()-self.last_auto>300:
+                            self.last_auto=time.time()
+                            try:
+                                self.automatic(items,data)
+                            except Exception as exc:
+                                print('Automatic archive skipped:',type(exc).__name__,str(exc),flush=True)
+                except Exception as exc:
+                    hot_done=False
+                    cold_done=self.cold_reconciler is None
+                    self.snapshot=dict(error='存储检测异常：'+str(exc),usage=None,items=[])
                 self.stop.wait(30 if complete or self.snapshot.get('error') else .05)
             self.reconciler.close()
             if self.cold_reconciler:self.cold_reconciler.close()
@@ -174,9 +190,15 @@ class Storage:
     def download(self,job_id):
         with closing(self.db()) as db:row=db.execute("SELECT result FROM jobs WHERE id=? AND status='completed'",(job_id,)).fetchone()
         if not row:raise ValueError('压缩包尚未完成')
-        path=Path(json.loads(row['result'])['path']).resolve()
-        cold=cold_root(self.root)
-        allowed=path.is_relative_to(self.root) or (cold is not None and path.is_relative_to(cold))
+        result=json.loads(row['result'] or '{}')
+        raw_path=result.get('path')
+        if not isinstance(raw_path,str) or not raw_path:raise ValueError('该任务未生成可下载压缩包')
+        path=Path(raw_path).resolve()
+        if path.is_relative_to(self.root):
+            allowed=True
+        else:
+            cold=cold_root(self.root)
+            allowed=cold is not None and path.is_relative_to(cold)
         if not allowed or not path.name.endswith('.mf.zip') or not path.is_file():raise ValueError('压缩包不可用')
         return path
 

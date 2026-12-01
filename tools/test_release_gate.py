@@ -116,6 +116,44 @@ class ReleaseGateTests(unittest.TestCase):
                 build(source, output)
             self.assertFalse(output.exists())
 
+    def test_server_packager_excludes_transient_dev_artifacts_and_tools(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'source'
+            (source / 'scripts' / '__pycache__').mkdir(parents=True)
+            (source / '.pytest_cache' / 'v' / 'cache').mkdir(parents=True)
+            (source / 'tools').mkdir(parents=True)
+            (source / 'VERSION').write_text('1.0.3\n')
+            (source / 'assets.lock.json').write_text('{"files":[]}\n')
+            (source / 'scripts' / 'app.py').write_text('print("ok")\n')
+            # Transient dev/test artifacts and release-tooling files that appear in live checkouts.
+            (source / '.pytest_cache' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+            (source / '.pytest_cache' / 'v' / 'cache' / 'nodeids').write_text('[]\n')
+            (source / 'scripts' / '__pycache__' / 'app.cpython-313.pyc').write_bytes(b'\x00\x01compiled')
+            (source / 'scripts' / 'stale.pyc').write_bytes(b'\x00\x02stale')
+            (source / '.DS_Store').write_bytes(b'\x00\x00\x00\x01Bud1')
+            (source / 'scripts' / '.DS_Store').write_bytes(b'\x00\x00\x00\x01Bud1')
+            (source / 'tools' / 'release_record.pub').write_text('PUBLIC KEY\n')
+            (source / 'tools' / 'test_release_gate.py').write_text('QWEN_API_KEY="someRandomCredentialValue123"\n')
+
+            output = root / 'kinora-server-1.0.3.zip'
+            build(source, output)
+            inspect(output)
+            self.assertFalse((source / 'SOURCE_MANIFEST.json').exists())
+
+            with zipfile.ZipFile(output) as archive:
+                names = set(archive.namelist())
+                self.assertEqual(names, {
+                    'kinora-server-1.0.3/VERSION',
+                    'kinora-server-1.0.3/assets.lock.json',
+                    'kinora-server-1.0.3/scripts/app.py',
+                    'kinora-server-1.0.3/SOURCE_MANIFEST.json',
+                })
+                manifest = json.loads(archive.read('kinora-server-1.0.3/SOURCE_MANIFEST.json'))
+                self.assertEqual(set(manifest['sha256']), {'VERSION', 'assets.lock.json', 'scripts/app.py'})
+
 
 if __name__ == '__main__':
     unittest.main()

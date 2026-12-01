@@ -199,5 +199,166 @@ class ProductionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'动作生成'):
                 self.p.command(job,['motion_collector.py'],1)
 
+    def test_command_launcher_uses_existing_python_or_wrapper(self):
+        import sys
+        import review_production
+        cmd = review_production._python_command('qwen_motion_agent.py')
+        self.assertNotIn(str(review_production.PROJECT / 'python3'), cmd)
+        if cmd[0] == 'bash':
+            self.assertTrue(Path(cmd[1]).is_file())
+        else:
+            self.assertEqual(cmd[0], sys.executable)
+            self.assertTrue(Path(cmd[0]).is_file())
+
+        job = self.launch()
+        child = Mock(); child.poll.return_value = 0; child.returncode = 0
+        with tempfile.TemporaryDirectory() as fake_proj:
+            fake = Path(fake_proj)
+            with patch.object(review_production, 'PROJECT', fake), \
+                    patch('review_production.subprocess.Popen', return_value=child) as popen:
+                self.assertTrue(self.p._command_once(job, ['worker.py', '--flag'], None))
+                self.assertEqual(popen.call_args.args[0], [sys.executable, 'worker.py', '--flag'])
+            wrapper = fake / 'commands/python_on_jfc.sh'
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text('#!/usr/bin/env bash\nexec python3 "$@"\n')
+            with patch.object(review_production, 'PROJECT', fake), \
+                    patch('review_production.subprocess.Popen', return_value=child) as popen:
+                self.assertTrue(self.p._command_once(job, ['worker.py', '--flag'], None))
+                self.assertEqual(popen.call_args.args[0], ['bash', str(wrapper), 'worker.py', '--flag'])
+
+    def test_production_flow_pending_accepts_relative_root(self):
+        import production_flow
+        from g2h.collection_store import connect
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            rel = Path('rel_farm')
+            db = connect(rel / 'topics/walking')
+            try:
+                with db:
+                    db.execute("INSERT INTO tasks(id, spec) VALUES (?, ?)", ('t1', '{}'))
+            finally:
+                db.close()
+            self.assertEqual(production_flow.pending(rel, 'walking'), 1)
+            self.assertEqual(production_flow.pending('rel_farm', 'walking'), 1)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_superseded_semantic_reject_does_not_brick_topic_but_terminal_failure_still_stops(self):
+        import production_flow
+        from g2h.collection_store import CollectionStore, task_id
+        from g2h.semantic_queue import reject
+
+        folder = self.root / 'topics/walking'
+        spec1 = {'text': 'A person walks left.', 'topic': 'walking', 'seed': 42, 'duration_s': 8}
+        id1 = task_id(spec1)
+        report = {'status': 'fail', 'reasons': ['要求向左侧移'], 'checks': []}
+
+        with CollectionStore(folder) as store:
+            with store.db:
+                store.db.execute("INSERT INTO tasks(id, spec) VALUES (?, ?)", (id1, json.dumps(spec1)))
+            job1 = {'id': id1, 'spec': spec1, 'motion': str(folder / 'work/missing.npz')}
+            reject(store, job1, report)
+            self.assertFalse(production_flow._has_terminal_failure(store.db))
+            id2, raw2 = store.db.execute("SELECT id, spec FROM tasks WHERE state='pending'").fetchone()
+
+        # Batch production continues past superseded semantic failure and completes when retry succeeds.
+        job = self.launch()
+        def fake_command(job_id, arguments, gpu_fd, cmd_folder=None):
+            if Path(arguments[0]).name == 'motion_collector.py':
+                with closing(sqlite3.connect(folder / 'index.sqlite3')) as db, db:
+                    db.execute("UPDATE tasks SET state='done' WHERE state='pending'")
+            return True
+
+        with patch.object(self.p, 'command', side_effect=fake_command):
+            self.p.execute(job)
+        with closing(self.p.db()) as db:
+            self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?', (job,)).fetchone()[0], 'completed')
+
+        # Future run on the same topic is not bricked by historical superseded semantic-reject row.
+        with closing(sqlite3.connect(folder / 'index.sqlite3')) as db, db:
+            db.execute("INSERT INTO tasks(id, spec) VALUES (?, ?)", ('future-task', json.dumps({'seed': 99})))
+        job_next = self.launch()
+        with patch.object(self.p, 'command', side_effect=fake_command):
+            self.p.execute(job_next)
+        with closing(self.p.db()) as db:
+            self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?', (job_next,)).fetchone()[0], 'completed')
+
+        # Exhausted semantic failure (attempt 3/3 with no retry child) still stops production.
+        with CollectionStore(folder) as store:
+            spec2 = json.loads(raw2)
+            reject(store, {'id': id2, 'spec': spec2, 'motion': str(folder / 'work/missing.npz')}, report)
+            id3, raw3 = store.db.execute("SELECT id, spec FROM tasks WHERE state='pending'").fetchone()
+            spec3 = json.loads(raw3)
+            reject(store, {'id': id3, 'spec': spec3, 'motion': str(folder / 'work/missing.npz')}, report)
+            self.assertTrue(production_flow._has_terminal_failure(store.db))
+            with store.db:
+                store.db.execute("INSERT INTO tasks(id, spec) VALUES (?, ?)", ('pending-after-exhaust', '{}'))
+
+        job_fail = self.launch()
+        with patch.object(self.p, 'command', side_effect=fake_command):
+            self.p.execute(job_fail)
+        with closing(self.p.db()) as db:
+            row = db.execute('SELECT status, message FROM jobs WHERE id=?', (job_fail,)).fetchone()
+            self.assertEqual(row['status'], 'failed')
+            self.assertIn('有失败任务', row['message'])
+
+        # Non-semantic failure (including NULL error) is always terminal.
+        with CollectionStore(self.root / 'topics/running') as store:
+            with store.db:
+                store.db.execute("INSERT INTO tasks(id, spec, state, error) VALUES (?, ?, 'failed', NULL)", ('f1', '{}'))
+            self.assertTrue(production_flow._has_terminal_failure(store.db))
+
+    def test_supervisor_submits_custom_robot_slot_when_external_scheduler_enabled(self):
+        import sys
+        import production_supervisor
+        from review_retarget import SLOT_LIMIT
+
+        class OneShotEvent:
+            def __init__(self):
+                self._set = False
+            def is_set(self):
+                return self._set
+            def set(self):
+                self._set = True
+            def wait(self, timeout=None):
+                self._set = True
+
+        for external in (True, False):
+            with self.subTest(external=external), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = root / 'topics.json'
+                cfg.write_text(json.dumps({'topics': [{'id': 'walking', 'name': '走路'}]}))
+                if external:
+                    sched = root / 'review/retarget/scheduler.json'
+                    sched.parent.mkdir(parents=True, exist_ok=True)
+                    sched.write_text(json.dumps({'external_scheduler': True, 'total_slots': 8}))
+                prod_mock = Mock()
+                prod_mock.folder = root / 'review/production'
+                prod_mock.folder.mkdir(parents=True, exist_ok=True)
+                retarget_stage = Mock()
+                control_stage = Mock()
+                pipeline_mock = Mock()
+                pipeline_mock.stages = {'control': control_stage, 'retarget': retarget_stage}
+                retarget_mock = Mock()
+                stop_ev = OneShotEvent()
+                with patch.dict(os.environ, {'SQLITE_TMPDIR': tmp}), \
+                        patch.object(sys, 'argv', ['production_supervisor.py', '--root', str(root), '--config', str(cfg)]), \
+                        patch.object(production_supervisor, 'Production', return_value=prod_mock), \
+                        patch.object(production_supervisor, 'Pipeline', return_value=pipeline_mock), \
+                        patch.object(production_supervisor, 'Custom', return_value=Mock()), \
+                        patch.object(production_supervisor, 'Retarget', return_value=retarget_mock), \
+                        patch.object(production_supervisor, 'MotionEdits', return_value=Mock()), \
+                        patch.object(production_supervisor.threading, 'Event', return_value=stop_ev), \
+                        patch.object(production_supervisor.signal, 'signal'):
+                    production_supervisor.main()
+                if external:
+                    retarget_stage.submit.assert_called_once_with(
+                        'custom-robot', retarget_mock.tick, SLOT_LIMIT - 1, True, stop_ev, True
+                    )
+                else:
+                    names = [c.args[0] for c in retarget_stage.submit.call_args_list]
+                    self.assertEqual(names, ['retarget-0', 'retarget-1'])
+
 
 if __name__=='__main__':unittest.main()

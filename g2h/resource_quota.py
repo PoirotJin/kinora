@@ -72,11 +72,12 @@ def reserve(root,key,owner,amounts,role='user'):
     exempt=_is_exempt(root,owner,role)
     with closing(connect(root)) as db,db:
         db.execute('BEGIN IMMEDIATE')
-        existing={r[0]:r for r in db.execute('SELECT kind,owner,reserved FROM reservations WHERE id IN ('+
+        existing={r[0]:r for r in db.execute('SELECT kind,owner,reserved,state FROM reservations WHERE id IN ('+
                   ','.join('?' for _ in amounts)+')',[key+':'+kind for kind in amounts])}
         for kind,amount in amounts.items():
             old=existing.get(kind)
             if old:
+                if old[3]!='reserved':raise ValueError('Reservation ID already settled')
                 if old[1]!=owner or old[2]!=amount:raise ValueError('Reservation ID reused with different values')
                 continue
             used=usage(db,owner,kind,now)

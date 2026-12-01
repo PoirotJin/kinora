@@ -84,5 +84,20 @@ class DirectionTests(unittest.TestCase):
             self.assertEqual(batch(self.root,'walking',16,mib_per_second=16),2)
         self.assertEqual(index.statuses(self.root,[mid])[mid],'fail')
 
+    def test_statuses_and_summary_accept_relative_root(self):
+        import os
+        self.save(1, 'pass')
+        mid = short_id(1)
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.root.parent)
+            rel = Path(self.root.name)
+            self.assertEqual(index.statuses(rel, [mid]), {mid: 'pass'})
+            self.assertEqual(index.summary(rel)['checked'], 1)
+            self.assertEqual(index.statuses(self.root.name, [mid]), {mid: 'pass'})
+            self.assertEqual(index.summary(self.root.name)['checked'], 1)
+        finally:
+            os.chdir(old_cwd)
+
 
 if __name__=='__main__':unittest.main()

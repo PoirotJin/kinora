@@ -34,17 +34,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 
 def rig(project=PROJECT):
-    """Same farm compatibility rig the Kimodo worker composes with.
-
-    It lives in the project tree, not in the service's data root.
-    """
-    folder = Path(project) / 'third_party/HY-Motion-1.0/scripts/gradio/static/assets/dump_wooden'
-    rest = np.fromfile(folder / 'j_template.bin', dtype=np.float32).reshape(-1, 3).astype(np.float64)
-    parents = np.fromfile(folder / 'kintree.bin', dtype=np.int32).copy()
-    if rest.shape != (52, 3) or parents.shape != (52,):
-        raise ValueError('缺少兼容的拼接骨架')
-    parents[0] = -1
-    return rest, parents
+    from .human_rig import load
+    return load()
 
 
 def _yaw(turn_right_deg):
@@ -112,7 +103,8 @@ def transform(arrays, start, end, turn_right_deg=0.0, offset_x_m=0.0, offset_z_m
         if key in ('native_transl', 'smpl_trans'):
             out[key] = moved.astype(dtype)
         elif key == 'native_keypoints3d':
-            out[key] = (out[key].astype(np.float64) @ yaw.T).astype(dtype)
+            pivot = out[key][:, :1].astype(np.float64)
+            out[key] = ((out[key].astype(np.float64) - pivot) @ yaw.T + pivot).astype(dtype)
         elif key == 'smpl_poses':
             shaped = out[key].reshape(count, 52, 3).copy(); shaped[:, 0] = poses
             out[key] = shaped.reshape(out[key].shape).astype(dtype)

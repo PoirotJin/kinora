@@ -348,6 +348,84 @@ class HarnessCoreTests(unittest.TestCase):
             reopened = Store(self.folder.name)
             self.assertEqual(reopened.get_task('alice', self.task['id'])['id'], self.task['id'])
 
+    def test_claim_require_runnable_prevents_toctou_advance_after_pause(self):
+        # Simulate another worker transitioning the task into awaiting_review
+        # between advance()'s initial get_task() and claim().
+        real_claim = self.store.claim
+        raced = []
+        def racing_claim(*args, **kwargs):
+            if not raced:
+                raced.append(True)
+                other_lease = real_claim('alice', self.task['id'], 'other-worker', decision_owner='other')
+                self.store.set_runtime_status(other_lease, 'awaiting_review', 'Ready for review', finished=True)
+                self.store.release(other_lease)
+            return real_claim(*args, **kwargs)
+        calls = []
+        class CountingDriver:
+            def next_action(self, *args):
+                calls.append(1)
+                return {'kind': 'wait', 'message': 'should not run'}
+        with patch.object(self.store, 'claim', side_effect=racing_claim):
+            result = Harness(self.store, self.registry, CountingDriver(), driver_id='late-worker').advance('alice', self.task['id'])
+        self.assertEqual(result['status'], 'awaiting_review')
+        self.assertEqual(calls, [])
+        self.assertEqual(len(result['runs']), 1)
+
+    def test_reconcile_only_preserves_driver_owner_and_explicit_takeover_transfers_it(self):
+        self.tool(lambda *a: {'state': 'waiting', 'handle': {'job': 'j1'}},
+                  reconcile=lambda *a: {'state': 'succeeded', 'handle': {'job': 'j1'}})
+        server = Harness(self.store, self.registry, Driver({'kind': 'tool', 'tool': 'generate', 'arguments': {}}),
+                         driver_id='server-agent')
+        waiting = server.advance('alice', self.task['id'])
+        self.assertEqual(waiting['status'], 'waiting')
+        reconciled = Harness(self.store, self.registry, None, driver_id='external-local').advance(
+            'alice', self.task['id'], reconcile_only=True)
+        self.assertEqual(reconciled['status'], 'ready')
+        self.assertEqual(reconciled['operations'][0]['status'], 'succeeded')
+        with self.store._db() as db:
+            owner = db.execute('SELECT decision_owner FROM runs WHERE task_id=?', (self.task['id'],)).fetchone()['decision_owner']
+        self.assertEqual(owner, 'server-agent')
+        with self.assertRaises(Conflict):
+            Harness(self.store, self.registry, Driver(), driver_id='external-local').advance('alice', self.task['id'])
+        taken = Harness(self.store, self.registry, Driver({'kind': 'wait', 'message': 'taken over'}),
+                        driver_id='external-local').advance('alice', self.task['id'], takeover=True)
+        self.assertEqual(taken['status'], 'waiting_user')
+        self.assertTrue(any(e['kind'] == 'decision_driver_takeover' and e['body']['from'] == 'server-agent'
+                            and e['body']['to'] == 'external-local' for e in taken['events']))
+
+    def test_provider_handles_null_tool_calls_as_harness_error(self):
+        import json
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n):
+                return json.dumps({'choices': [{'message': {'content': 'hi', 'tool_calls': None}}]}).encode()
+        class Opener:
+            def open(self, req, timeout=None): return Resp()
+        driver = OpenAICompatibleDriver('http://127.0.0.1:8080/v1', 'model', 'secret')
+        with patch('urllib.request.build_opener', return_value=Opener()):
+            with self.assertRaisesRegex(HarnessError, 'exactly one tool'):
+                driver.next_action(self.task, [])
+
+    def test_list_tasks_cursor_pagination_walks_all_tasks_without_duplicates(self):
+        ids = [self.task['id']]
+        for i in range(4):
+            ids.append(self.store.create_task('alice', f'page-{i}', f'Goal {i}')['id'])
+        # Force identical timestamps on a pair to exercise the id DESC tie-breaker.
+        with self.store._db(True) as db:
+            db.execute('UPDATE tasks SET updated=1000.0 WHERE id IN (?,?)', (ids[1], ids[2]))
+        seen = []
+        cursor = None
+        while True:
+            page, cursor = self.store.list_tasks('alice', limit=2, after=cursor, include_cursor=True)
+            seen.extend(t['id'] for t in page)
+            if cursor is None:
+                break
+        self.assertEqual(len(seen), len(ids))
+        self.assertEqual(set(seen), set(ids))
+        # Foreign or unknown cursor fails closed with empty page.
+        self.assertEqual(self.store.list_tasks('bob', limit=2, after=ids[0], include_cursor=True), ([], None))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -334,5 +334,26 @@ class EditQueueTests(QueueFixture, unittest.TestCase):
         self.assertEqual(after - before, 0.0)
         self.assertFalse(list((self.root / 'topics/kimodo_edits/work').glob(f"{row['id']}*")))
 
+    def test_retry_after_capacity_unavailable_uses_fresh_quota_ticket_and_bills(self):
+        from g2h import resource_quota
+        from g2h.capacity import CapacityUnavailable
+
+        self.submit()
+        self.queue.prepare()
+        with patch('g2h.capacity.reservation', side_effect=CapacityUnavailable('磁盘空间不足')), \
+             patch('inference_worker.request_batch') as generate:
+            self.queue.run()
+        generate.assert_not_called()
+        self.assertEqual(self.queue.get('alice', 'hedit_request_123')['status'], 'ready')
+        with patch('inference_worker.request_batch', side_effect=self.fake_worker) as generate:
+            self.queue.run()
+        generate.assert_called_once()
+        row = self.queue.get('alice', 'hedit_request_123')
+        self.assertEqual(row['status'], 'completed', row['message'])
+        self.assertGreater(resource_quota.snapshot(self.root, 'alice', 'user')['resources']['motion_seconds']['used'], 0.0)
+        with sqlite3.connect(self.root / 'review/resource_quota.sqlite3') as db:
+            ids = {r[0].rsplit(':', 1)[0] for r in db.execute("SELECT id FROM reservations WHERE kind='motion_seconds'")}
+            self.assertEqual(len(ids), 2)
+
 
 if __name__=='__main__':unittest.main()

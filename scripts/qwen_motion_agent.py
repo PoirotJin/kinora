@@ -364,6 +364,8 @@ def _run_single(args, topics):
 
 def run_agent(args, topics):
     """Every generator request receives one topic and requests one prompt."""
+    if getattr(args, 'work_key', None) and (args.rounds != 1 or args.per_topic != 1 or len(topics) != 1):
+        raise ValueError('work-key requires one topic, one round, and --per-topic 1')
     single=copy.copy(args);single.rounds=1;single.per_topic=1
     for _ in range(args.rounds):
         complete=True
@@ -380,7 +382,7 @@ def main():
     parser.add_argument("--root", type=Path, default=farm.PROJECT / "outputs/text_motion_farm")
     parser.add_argument("--config", type=Path, default=farm.PROJECT / "data/farm/topics.json")
     parser.add_argument("--topic", dest="topics", action="append")
-    parser.add_argument('--work-key',help='Persistent production step key; one topic/one round only')
+    parser.add_argument('--work-key',help='Persistent production step key; one topic, one round, and --per-topic 1 only')
     parser.add_argument("--model", default="qwen3.8-flash")
     parser.add_argument("--key-file", type=Path, default=Path.home() / ".config/gen2humanoid/dashscope_api_key")
     parser.add_argument("--per-topic", type=int, default=3)
@@ -397,7 +399,7 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
     args = parser.parse_args()
     args.root = args.root.resolve()
-    if args.work_key and (not re.fullmatch(r'[a-zA-Z0-9_-]{1,120}',args.work_key) or args.rounds!=1 or len(args.topics or [])!=1):parser.error('work-key requires one topic and one round')
+    if args.work_key and (not re.fullmatch(r'[a-zA-Z0-9_-]{1,120}',args.work_key) or args.rounds!=1 or args.per_topic!=1 or len(args.topics or [])!=1):parser.error('work-key requires one topic, one round, and --per-topic 1')
     topics = farm.load_topics(args.config, args.topics)
     if not topics or not 1 <= args.per_topic <= 20 or args.per_topic * len(topics) > 30:
         parser.error("Require at least one topic, per-topic 1..20 and at most 30 prompts per request")

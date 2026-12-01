@@ -104,10 +104,13 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+MAX_METADATA_BYTES = 1048576
+
+
 def read_metadata(path):
     try:
         data = metadata_path(path).read_text()
-        if len(data) > 16384:
+        if len(data) > MAX_METADATA_BYTES:
             return {}
         value = json.loads(data)
         return value if isinstance(value, dict) else {}

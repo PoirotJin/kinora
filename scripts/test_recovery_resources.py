@@ -167,4 +167,29 @@ class Resources(unittest.TestCase):
         with f.open('ab') as out:out.write(b'corrupt')
         with self.assertRaises(ValueError):restore(folder,self.root/'bad-restore')
 
+    def test_recovery_databases_symlinks_relative_status_and_target_validation(self):
+        import review_recovery
+        assets_db=self.root/'harness_assets/assets.sqlite3';assets_db.parent.mkdir(parents=True,exist_ok=True)
+        batch_db=self.root/'review/retarget/batches/b1/batch.sqlite3';batch_db.parent.mkdir(parents=True,exist_ok=True)
+        for p in (assets_db,batch_db):
+            with closing(sqlite3.connect(p)) as db, db:db.execute('CREATE TABLE t(x)')
+        found={p.relative_to(self.root.resolve()).as_posix() for p in review_recovery.databases(self.root)}
+        self.assertIn('harness_assets/assets.sqlite3',found)
+        self.assertIn('review/retarget/batches/b1/batch.sqlite3',found)
+        previous=os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.assertTrue(review_recovery.status(Path('.'))['tiers'])
+        finally:
+            os.chdir(previous)
+        nested=self.root/'nested-backup';nested.mkdir()
+        (self.root/'backup_config.json').write_text(json.dumps({'target':str(nested),'keep':7}))
+        with self.assertRaises(ValueError):review_recovery.backup(self.root)
+        self.assertEqual(list(nested.iterdir()),[])
+        outside=self.root.parent/'outside.sqlite3'
+        with closing(sqlite3.connect(outside)) as db, db:db.execute('CREATE TABLE t(x)')
+        self.addCleanup(outside.unlink,missing_ok=True)
+        (self.root/'prompts.sqlite3').symlink_to(outside)
+        with self.assertRaisesRegex(ValueError,'symlink'):review_recovery.databases(self.root)
+
 if __name__=='__main__':unittest.main()

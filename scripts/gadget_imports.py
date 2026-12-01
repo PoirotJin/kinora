@@ -16,10 +16,13 @@ import time
 import zipfile
 import zlib
 from g2h.cold_storage import sync_dir
+from g2h.human_interaction import MAX_SCENE_BYTES
+from retarget_limits import MAX_FRAMES, MAX_NPZ_BYTES
 from review_access import private_file,Forbidden,active_account
 
-MAX_BYTES=4*1024*1024
+MAX_BYTES=MAX_NPZ_BYTES
 FIELDS={'fps','native_keypoints3d','native_transl','smpl_poses'}
+OPTIONAL={'root_origin','rest_joints','parents','scene_spec_json'}
 
 
 class ImportedSourceCorrupt(ValueError):
@@ -60,10 +63,11 @@ def validate_npz(raw):
 
 def _read_npz(raw):
     import numpy as np
-    if not 0<len(raw)<=MAX_BYTES:raise ValueError('NPZ最大4 MiB')
+    if not 0<len(raw)<=MAX_BYTES:raise ValueError('NPZ最大12 MiB')
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         members=archive.infolist()
-        if len(members)!=4 or {m.filename for m in members}!={k+'.npy' for k in FIELDS}:raise ValueError('NPZ仅允许规定的4个数值字段')
+        names={m.filename[:-4] for m in members if m.filename.endswith('.npy')}
+        if len(names)!=len(members) or not FIELDS<=names or not names<=FIELDS|OPTIONAL:raise ValueError('NPZ包含不支持或重复的数值字段')
         if any(member.flag_bits & 1 for member in members):raise ValueError('NPZ 压缩文件不能加密。')
         if sum(m.file_size for m in members)>MAX_BYTES:raise ValueError('解压后NPZ超出限制')
         shapes={}
@@ -73,25 +77,42 @@ def _read_npz(raw):
                 if version==(1,0):shape,order,dtype=np.lib.format.read_array_header_1_0(stream)
                 elif version==(2,0):shape,order,dtype=np.lib.format.read_array_header_2_0(stream)
                 else:raise ValueError('不支持的NPY版本')
-                if dtype.kind not in 'fi' or dtype.itemsize>8 or len(shape)>3:raise ValueError('仅接受数值数组')
+                scene_field = member.filename == 'scene_spec_json.npy'
+                if scene_field:
+                    if len(shape) != 1 or dtype != np.uint8:
+                        raise ValueError('无效人体场景 NPZ 字段')
+                elif dtype.kind not in 'fi' or dtype.itemsize>8 or len(shape)>3:
+                    raise ValueError('仅接受数值数组')
                 size=1
                 for n in shape:
-                    if not 1<=n<=720:raise ValueError('无效数组维度')
+                    if not 1<=n<=(MAX_SCENE_BYTES if scene_field else MAX_FRAMES):raise ValueError('无效数组维度')
                     size*=n
                 if size*dtype.itemsize>MAX_BYTES or size*dtype.itemsize!=member.file_size-stream.tell():raise ValueError('数组头与数据大小不一致')
                 shapes[member.filename[:-4]]=shape
         frames=shapes['native_keypoints3d'][0] if shapes['native_keypoints3d'] else 0
-        if not 2<=frames<=720 or shapes['native_keypoints3d']!=(frames,52,3) or shapes['native_transl']!=(frames,3) or shapes['smpl_poses'] not in ((frames,156),(frames,52,3)) or shapes['fps'] not in ((),(1,)):raise ValueError('SMPL-H字段形状不符合要求')
+        if not 2<=frames<=MAX_FRAMES or shapes['native_keypoints3d']!=(frames,52,3) or shapes['native_transl']!=(frames,3) or shapes['smpl_poses'] not in ((frames,156),(frames,52,3)) or shapes['fps'] not in ((),(1,)):raise ValueError('SMPL-H字段形状不符合要求')
     with np.load(io.BytesIO(raw),allow_pickle=False) as data:
-        arrays={name:np.array(data[name],copy=True) for name in FIELDS}
+        arrays={name:np.array(data[name],copy=True) for name in names}
+    if 'scene_spec_json' in arrays:
+        from g2h.human_interaction import decode
+        decode(arrays['scene_spec_json'], frames)
     if not all(np.isfinite(a).all() for a in arrays.values()):raise ValueError('数组包含NaN/Infinity')
     if float(arrays['fps'].reshape(-1)[0])!=30:raise ValueError('当前重定向器要求30 FPS，请先在本地转换')
     if max(float(np.abs(arrays[k]).max()) for k in FIELDS)>100000:raise ValueError('数值范围异常')
+    for name,shape in {'root_origin':(3,), 'rest_joints':(52,3), 'parents':(52,)}.items():
+        if name in arrays and arrays[name].shape!=shape:raise ValueError('Invalid optional geometry: '+name)
+    if 'parents' in arrays:
+        parents=arrays['parents']
+        if parents.dtype.kind not in 'iu' or parents[0] not in (-1,0) or any(not 0<=parents[i]<i for i in range(1,52)):raise ValueError('Invalid hierarchy')
+    if 'rest_joints' in arrays:
+        from g2h.human_rig import motion_rig
+        motion_rig(arrays)
+        if 'root_origin' in arrays and not np.allclose(arrays['root_origin'],arrays['rest_joints'][0],atol=1e-6,rtol=0):raise ValueError('Conflicting root origin')
     return arrays
 
 class Imports:
     def __init__(self,root):
-        self.root=Path(root);self.folder=self.root/'review/gadget/imports';self.path=private_file(self.folder/'index.sqlite3')
+        self.root=Path(root).resolve();self.folder=self.root/'review/gadget/imports';self.path=private_file(self.folder/'index.sqlite3')
         with closing(self.db()) as db:
             db.execute('CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY,owner TEXT,sha256 TEXT,text TEXT,created REAL,bytes INTEGER)');db.commit()
     def db(self):

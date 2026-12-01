@@ -78,15 +78,18 @@ class Index:
         snapshot = self.snapshot
         if changed or snapshot is None:
             db = self.catalog.db
-            # One read transaction keeps prompt and motion mappings consistent.
-            db.execute('BEGIN')
-            try:
-                prompts = json.loads(db.execute("SELECT json_group_array(json_array(id,"
-                    "json_extract(item,'$.text'),json_extract(item,'$.duration_s'))) FROM prompts").fetchone()[0])
-                motions = json.loads(db.execute('SELECT json_group_array(json_array(number,task_id,text_id,topic)) '
-                    'FROM (SELECT number,task_id,text_id,topic FROM motion_links ORDER BY number)').fetchone()[0])
-            finally:
-                db.rollback()
+            if db is None:
+                prompts, motions = [], []
+            else:
+                # One read transaction keeps prompt and motion mappings consistent.
+                db.execute('BEGIN')
+                try:
+                    prompts = json.loads(db.execute("SELECT json_group_array(json_array(id,"
+                        "json_extract(item,'$.text'),json_extract(item,'$.duration_s'))) FROM prompts").fetchone()[0])
+                    motions = json.loads(db.execute('SELECT json_group_array(json_array(number,task_id,text_id,topic)) '
+                        'FROM (SELECT number,task_id,text_id,topic FROM motion_links ORDER BY number)').fetchone()[0])
+                finally:
+                    db.rollback()
             positions = {row[0]: i for i, row in enumerate(prompts)}
             motions = [row for row in motions if row[2] in positions]
             from g2h.farm_index import short_id
@@ -96,9 +99,9 @@ class Index:
                 motions=tuple(tuple(row) for row in motions),
                 numbers=frozen([r[0] for r in motions], np.int64),
                 prompt_index=frozen([positions[r[2]] for r in motions], np.int32),
-                topic=frozen([r[3] for r in motions]),
-                ids=frozen(ids), bare_ids=frozen([v[1:] for v in ids]),
-                trimmed_ids=frozen([v[1:].lstrip('0') for v in ids]),
+                topic=frozen([r[3] for r in motions], str),
+                ids=frozen(ids, str), bare_ids=frozen([v[1:] for v in ids], str),
+                trimmed_ids=frozen([v[1:].lstrip('0') for v in ids], str),
                 durations=frozen([float(r[2]) if r[2] is not None else np.nan for r in prompts], np.float64),
             )
             from library_directions import prepare

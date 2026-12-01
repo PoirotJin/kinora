@@ -187,6 +187,79 @@ class HarnessServiceTests(unittest.TestCase):
         np.testing.assert_allclose(world[:, 0], arrays['native_transl'] + template[0], atol=1e-6)
         self.assertEqual(preview['quality']['semantic'], 'unknown')
 
+    def test_preview_falls_back_to_bundled_human_rig_without_third_party(self):
+        arrays = motion(aliases=False)
+        source = self.service.assets.register('alice', arrays)
+        with mock.patch.dict(os.environ, {'MOTIONFARM_PREVIEW_PACKER': ''}):
+            preview = self.service.preview(self.user, source['id'])
+        self.assertEqual(preview['frames'], 12)
+        self.assertEqual(len(preview['joints'][0]), 52)
+        self.assertEqual(preview['names'][0], 'pelvis')
+
+    def test_source_preserves_embedded_rig_scene_and_long_motion_from_real_legacy(self):
+        from g2h import human_interaction, human_rig
+        from g2h.kimodo_adapter import fk
+        from test_human_interaction import fixture as scene_fixture
+        rest, parents = human_rig.load()
+        frames = 900  # 30s (> 720-frame legacy upload cap)
+        local = np.broadcast_to(np.eye(3), (frames, 52, 3, 3)).copy()
+        points, _ = fk(local, rest, parents)
+        transl = np.zeros((frames, 3), dtype=np.float32)
+        poses = np.zeros((frames, 156), dtype=np.float32)
+        scene = scene_fixture()
+        record = {'motion': {'fps': np.array(30), 'native_keypoints3d': points.astype(np.float32),
+                             'native_transl': transl, 'smpl_poses': poses,
+                             'parents': parents, 'rest_joints': rest,
+                             'scene_spec_json': human_interaction.encode(scene)}}
+        legacy = type('Legacy', (), {'catalog': lambda self: type('DB', (), {'close': lambda self: None})()})()
+        service = HarnessService(self.root, legacy_store=legacy)
+        with mock.patch('gadget_library.detail', return_value={'motion_id': 'm00000100'}) as detail_mock, \
+             mock.patch('gadget_library.read_motion', return_value=record):
+            imported = service._source(self.user, 'm00000100')
+            detail_mock.assert_called_once_with(legacy, 'm00000100', self.user)
+        loaded, _ = service.assets.load('alice', imported['motion_id'])
+        self.assertEqual(len(loaded['native_transl']), 900)
+        self.assertIn('scene_spec_json', loaded)
+        np.testing.assert_array_equal(loaded['parents'], parents)
+        np.testing.assert_allclose(loaded['rest_joints'], rest)
+
+    def test_results_requires_candidate_status_accepted(self):
+        task = self.create()
+        cand = self.service.store.register_candidate('alice', task['id'], self.source['motion_id'])
+        self.service.accept(self.user, task['id'], {'candidate_id': cand['id']})
+        with self.service.store._db(True) as db:
+            db.execute("UPDATE candidates SET status='pending_review' WHERE id=?", (cand['id'],))
+        items = self.service.results(self.user)['items']
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0]['accepted'])
+
+    def test_tasks_endpoint_honors_after_cursor_pagination(self):
+        created = [self.service.create(self.user, {'request_id': f'cur-{i}', 'goal': f'Task {i}'})['id'] for i in range(5)]
+        first = self.service.tasks(self.user, {'limit': ['2']})
+        self.assertEqual(len(first['items']), 2)
+        self.assertEqual(first['next_after'], first['items'][-1]['id'])
+        second = self.service.tasks(self.user, {'limit': ['2'], 'after': [first['next_after']]})
+        self.assertEqual(len(second['items']), 2)
+        third = self.service.tasks(self.user, {'limit': ['2'], 'after': [second['next_after']]})
+        self.assertEqual(len(third['items']), 1)
+        self.assertIsNone(third['next_after'])
+        collected = [t['id'] for p in (first, second, third) for t in p['items']]
+        self.assertEqual(len(collected), 5)
+        self.assertEqual(set(collected), set(created))
+        with self.assertRaises(ValueError):
+            self.service.tasks(self.user, {'after': ['../bad']})
+
+    def test_motion_assets_context_preserves_static_root_origin_on_three_frame_clip(self):
+        arrays = motion(frames=3, aliases=False)
+        origin = np.array([0.1, 0.92, -0.05], dtype=np.float32)
+        arrays['root_origin'] = origin
+        stored = self.service.assets.register('alice', arrays)
+        ctx = self.service.assets.context('alice', stored['id'], 1, 2, padding=0)
+        self.assertEqual(ctx['arrays']['root_origin'].shape, (3,))
+        np.testing.assert_array_equal(ctx['arrays']['root_origin'], origin)
+        with self.assertRaises(ValueError):
+            self.service.assets.register('alice', dict(arrays, root_origin=np.zeros(4, dtype=np.float32)))
+
 
 if __name__ == '__main__':
     unittest.main()

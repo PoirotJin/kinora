@@ -1,5 +1,10 @@
 // Exercise real workspace event handlers without a browser, GPU or API calls.
-const assert=require('assert'),fs=require('fs'),vm=require('vm');
+const assert=require('assert'),fs=require('fs'),path=require('path'),vm=require('vm');
+const root=path.resolve(__dirname,'..');
+const indexHtml=fs.readFileSync(path.join(root,'web/review/index.html'),'utf8');
+// Current Kinora 1.0.3 web/review/index.html is the Admin Ops shell; harness.js runs against the legacy workbench DOM contract.
+assert(indexHtml.includes('src="/admin-ops.js"'),'web/review/index.html must load Admin Ops console');
+assert(!indexHtml.includes('src="/harness.js"'),'Admin Ops shell must not mount legacy harness.js');
 class Element {
  constructor(id=''){this.id=id;this.value='';this.textContent='';this.children=[];this.hidden=false;this.disabled=false;this.checked=false;this.files=[];this.style={};this.clientWidth=600;this.scrollWidth=9600;this.scrollLeft=0;this.attributes={};this.classList={toggle(){}};}
  append(...nodes){this.children.push(...nodes);}
@@ -16,7 +21,25 @@ class Element {
  getContext(){return {setTransform(){},clearRect(){},beginPath(){},moveTo(){},lineTo(){},stroke(){}};}
  getBoundingClientRect(){return {left:0,right:this.id==='harness-track-scroll'?600:900,width:this.id==='harness-track'?900:0,height:0};}
 }
-const ids=new Map([...fs.readFileSync('web/review/index.html','utf8').matchAll(/id="([^"]+)"/g)].map(m=>[m[1],new Element(m[1])]));
+const HARNESS_DOM_IDS=[
+ 'gadget','gallery','harness','harness-advance','harness-branch','harness-budget','harness-cancel',
+ 'harness-candidate-canvas','harness-candidate-label','harness-candidates','harness-capabilities',
+ 'harness-clock','harness-cost','harness-create','harness-detail','harness-end','harness-events',
+ 'harness-evidence','harness-feedback','harness-feedback-form','harness-feedback-submit',
+ 'harness-filmstrip','harness-frame-next','harness-frame-prev','harness-goal','harness-import-file',
+ 'harness-import-form','harness-import-submit','harness-issues','harness-load-source','harness-loop',
+ 'harness-mark-end','harness-mark-start','harness-move-selection','harness-new','harness-notice',
+ 'harness-play','harness-playhead','harness-refresh','harness-repair-progress','harness-requirements',
+ 'harness-rewrite-model','harness-ruler','harness-run-repair','harness-selection',
+ 'harness-selection-duration','harness-selection-note','harness-source','harness-source-canvas',
+ 'harness-source-label','harness-start','harness-submit','harness-task-budget','harness-task-list',
+ 'harness-task-state','harness-task-summary','harness-task-title','harness-timeline','harness-track',
+ 'harness-track-empty','harness-track-scroll','harness-track-stage','harness-trim-end',
+ 'harness-trim-start','harness-use-current','harness-zoom-fit','harness-zoom-in','harness-zoom-label',
+ 'harness-zoom-out','monitor','next-motion','page-nav','personal','production','retarget',
+ 'show-harness','storage','tasks','workspace'
+];
+const ids=new Map(HARNESS_DOM_IDS.map(id=>[id,new Element(id)]));
 const $=id=>{assert(ids.has(id),'Missing DOM element: '+id);return ids.get(id);};
 $('harness').hidden=true;$('harness-start').value='0';$('harness-end').value='1';$('harness-budget').value='3';$('harness-cost').value='0';
 const state={session:1,user:{username:'alice'},saving:false,dirty:false,current:null,frame:0,request:0};
@@ -42,7 +65,7 @@ const context={$,document:{getElementById:$,createElement:tag=>new Element(tag),
  crypto:{randomUUID:()=> '12345678-1234-1234-1234-123456789abc'},console,Number,Math,JSON,Error,Array,Uint8Array,
  setTimeout:fn=>{timers.set(++timerId,fn);return timerId;},clearTimeout:id=>timers.delete(id),
  btoa:value=>Buffer.from(value,'binary').toString('base64')};
-vm.createContext(context);vm.runInContext(fs.readFileSync('web/review/harness.js','utf8'),context);
+vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(root,'web/review/harness.js'),'utf8'),context);
 const submit={preventDefault(){}};
 function findText(node,text){if(node.textContent===text)return node;for(const child of node.children||[]){const found=findText(child,text);if(found)return found;}return null;}
 (async()=>{

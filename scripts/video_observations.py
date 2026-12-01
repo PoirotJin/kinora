@@ -1,5 +1,6 @@
 """CPU stage of the video motion pipeline, run in the isolated vision environment."""
 import json
+import signal
 import sys
 from pathlib import Path
 import tempfile
@@ -12,8 +13,12 @@ from g2h.video_shots import prepare_shots, tracked_landmarks
 from g2h.video_pose import fit_observations, scene_conditions
 
 
+def _handle_terminate(_signum, _frame):
+    raise SystemExit(143)
+
+
 def prepare(source, model, destination):
-    with tempfile.TemporaryDirectory(dir=destination) as scratch:
+    with tempfile.TemporaryDirectory(dir=destination, prefix='obs-tmp-') as scratch:
         shots = prepare_shots(source, scratch)
         world, _, scores = tracked_landmarks(shots, model)
     reference, confidence, shot_reports = fit_observations(world,scores,shots)
@@ -57,6 +62,7 @@ def prepare(source, model, destination):
 
 
 if __name__=='__main__':
+    signal.signal(signal.SIGTERM, _handle_terminate)
     directory = Path(sys.argv[1])
     manifest = prepare(directory/'input.video',Path(sys.argv[2]),directory)
     tmp = directory/'reference.tmp'

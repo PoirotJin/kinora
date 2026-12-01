@@ -91,7 +91,7 @@ def recovery(root,user,query):
             if type(created) not in (int,float) or not math.isfinite(created) or not isinstance(key,str) or not 1<=len(key)<=100:raise ValueError()
         except (ValueError,TypeError):raise ValueError('无效恢复分页游标') from None
     folder,table=('custom','requests') if kind=='generate' else ('retarget','jobs') if kind=='retarget' else ('gadget/imports','imports')
-    path=Path(root)/'review'/folder/('index.sqlite3' if kind=='source' else 'jobs.sqlite3')
+    path=Path(root).resolve()/'review'/folder/('index.sqlite3' if kind=='source' else 'jobs.sqlite3')
     rows=[]
     if path.is_file():
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
@@ -104,7 +104,8 @@ def recovery(root,user,query):
     return dict(identity=Keys(root).identity(user['username']),records=items,next_after=json.dumps([rows[limit-1][1],rows[limit-1][0]],separators=(',',':')) if len(rows)>limit else None)
 
 def handle_api(handler,parsed,write):
-    root=handler.server.store.root
+    from pathlib import Path
+    root=Path(handler.server.store.root).resolve()
     name=parsed.path.removeprefix('/api/gadget/v1/')
     if name not in ROUTES:return handler.send(404,{'error':'Unknown Gadget endpoint'})
     authorization=handler.headers.get('Authorization','')
@@ -115,6 +116,7 @@ def handle_api(handler,parsed,write):
     query=parse_qs(parsed.query);key=query.get('id',[''])[0]
     if name.startswith('harness_'):
         from harness_service import HarnessService
+        from retarget_limits import MAX_IMPORT_BODY_BYTES
         service=HarnessService(root,handler.server.store)
         if name in ('harness_capabilities','harness_tasks','harness_task'):
             if write:return handler.send(405,{'error':'Read-only task endpoint'})
@@ -122,10 +124,12 @@ def handle_api(handler,parsed,write):
                     service.tasks(user,query) if name=='harness_tasks' else service.detail(user,key))
             return handler.send(200,result)
         if not write:return handler.send(405,{'error':'Task mutation requires POST'})
-        limits={'harness_import':6*1024*1024,'harness_step':96*1024,'harness_create':32*1024,'harness_feedback':32*1024}
+        limits={'harness_import':MAX_IMPORT_BODY_BYTES,'harness_step':96*1024,'harness_create':32*1024,'harness_feedback':32*1024}
         value=handler.body(limit=limits.get(name,16000))
         if not isinstance(value,dict):raise ValueError('Task request must be an object')
-        if name=='harness_create':return handler.send(201,service.create(user,value))
+        if name=='harness_create':
+            from review_harness import create_input
+            return handler.send(201,service.create(user,create_input(value)))
         task_id=value.get('task_id')
         if name=='harness_step':
             if set(value)!={'task_id','decision_id','action'}:raise ValueError('Step requires task_id, decision_id and action')
@@ -152,7 +156,7 @@ def handle_api(handler,parsed,write):
         retarget_limit=handler.server.retarget.user_concurrency_limit(user)
         return handler.send(200,dict(version='1',robots=catalog(),max_unfinished_per_user=retarget_limit,
             max_unfinished_retarget_per_user=retarget_limit,max_unfinished_generate_per_user=5,max_imports_per_user=None,
-            import_format='SMPL-H NPZ: fps=30, native_keypoints3d[T,52,3], native_transl[T,3], smpl_poses[T,156]; 2<=T<=720; meters; HY coordinates Y-up',
+            import_format='SMPL-H NPZ: fps=30, native_keypoints3d[T,52,3], native_transl[T,3], smpl_poses[T,156]; 2<=T<=3600; meters; HY coordinates Y-up',
             workflows=['search → motion → source','generate → poll → source','generate → poll → retarget → poll → download','import → retarget → poll → download'],
             gadget_version='0.9',**__import__('gadget_capabilities').capabilities(),tag_filters=['tag_group','tag','tagged_by'],prompt_modes=['exact_english'],rewrite_location='local_agent',search_mode='keyword_all_terms',
             topics=handler.server.store.topics(),source_format='HY-compatible numeric SMPL-H NPZ',
@@ -185,7 +189,8 @@ def handle_api(handler,parsed,write):
     if name=='import' and write:
         from gadget_imports import Imports
         from g2h.capacity import CapacityUnavailable
-        value=handler.body(limit=6*1024*1024)
+        from retarget_limits import MAX_IMPORT_BODY_BYTES
+        value=handler.body(limit=MAX_IMPORT_BODY_BYTES)
         if not isinstance(value.get('npz_base64'),str):raise ValueError('缺少npz_base64')
         raw=base64.b64decode(value['npz_base64'],validate=True)
         try:
@@ -213,6 +218,15 @@ def handle_api(handler,parsed,write):
                 def detail(self,identifier):
                     Imports(root).get(identifier,user['username']);return {'location':{'uploaded':True}}
             store=Store()
+        elif mid.startswith('ma_'):
+            from review_access import require_motion_access
+            asset_meta=require_motion_access(handler.server.store,mid,user)
+            class AssetStore:
+                root=handler.server.store.root
+                @staticmethod
+                def detail(_identifier):
+                    return {'location':{'sha256':asset_meta['sha256']},'text':asset_meta.get('description',''),'parent_id':asset_meta.get('parent_id')}
+            store=AssetStore()
         else:
             from gadget_library import detail
             detail(handler.server.store,mid,user)

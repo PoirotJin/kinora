@@ -13,6 +13,8 @@ class ResultStatusTests(unittest.TestCase):
         service.store=SimpleNamespace(list_tasks=lambda *a,**kw:[task],get_task=lambda *a:detail)
         self.assertFalse(service.results({'username':'alice'})['items'][0]['accepted'])
         detail['status']='accepted'
+        self.assertFalse(service.results({'username':'alice'})['items'][0]['accepted'])
+        candidate['status']='accepted'
         self.assertTrue(service.results({'username':'alice'})['items'][0]['accepted'])
 
 

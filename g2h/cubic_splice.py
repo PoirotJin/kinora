@@ -58,16 +58,26 @@ def transform(arrays, start, end, yaw, x, z):
     return out
 
 
-def _with_pivot(arrays, old, new):
-    offset = old - new
-    if np.max(np.abs(offset)) <= 1e-7:
+def _anchor_to_rest(arrays, origin, target=None):
+    """Place keypoints on target rest origin while preserving preview world poses."""
+    target = origin if target is None else target
+    points = arrays['native_keypoints3d'].astype(np.float64)
+    kp_delta = target - points[:, :1]
+    transl_delta = origin - target
+    if np.max(np.abs(kp_delta)) <= 1e-7 and np.max(np.abs(transl_delta)) <= 1e-7:
         return arrays
     out = dict(arrays)
-    out['native_keypoints3d'] = (arrays['native_keypoints3d'] - offset).astype(arrays['native_keypoints3d'].dtype)
-    for key in ('native_transl', 'smpl_trans'):
-        if key in arrays:
-            out[key] = (arrays[key] + offset).astype(arrays[key].dtype)
+    if np.max(np.abs(kp_delta)) > 1e-7:
+        out['native_keypoints3d'] = (points + kp_delta).astype(arrays['native_keypoints3d'].dtype)
+    if np.max(np.abs(transl_delta)) > 1e-7:
+        for key in ('native_transl', 'smpl_trans'):
+            if key in arrays:
+                out[key] = (arrays[key].astype(np.float64) + transl_delta).astype(arrays[key].dtype)
     return out
+
+
+def _with_pivot(arrays, old, new):
+    return _anchor_to_rest(arrays, old, new)
 
 
 def bounded_floor_lift(heights, u):
@@ -88,11 +98,12 @@ def align_rest_origins(a, b):
     if not np.array_equal(parents, parents_b) or not np.allclose(
             rest - rest[0], rest_b - rest_b[0], atol=5e-3, rtol=0):
         raise ValueError('两段素材骨架不一致，无法拼接')
-    return _with_pivot(b, rest_b[0], rest[0]), rest, parents
+    return _anchor_to_rest(b, rest_b[0], rest[0]), rest, parents
 
 
 def join(a, b, frames):
     b, rest, parents = align_rest_origins(a, b)
+    a = _anchor_to_rest(a, rest[0])
     duration(frames)
     gap = splice.gap(a, b)
     seconds = frames / 30

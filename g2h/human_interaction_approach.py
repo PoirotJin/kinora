@@ -120,7 +120,7 @@ def repair_top_approach(arrays, scene, rest, parents):
             continue
         result = dict(arrays)
         for field, values in {'native_keypoints3d': new_points,
-                              'smpl_poses': updated[selected].reshape(-1, 156),
+                              'smpl_poses': updated[selected].reshape(-1, *arrays['smpl_poses'].shape[1:]),
                               'native_rot6d': new_rot[..., :2].reshape(-1, 52, 6)}.items():
             if field in arrays:
                 result[field] = arrays[field].copy()

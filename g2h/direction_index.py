@@ -72,15 +72,17 @@ def clause(status, column='m.number'):
 def statuses(root, ids):
     from g2h.farm_index import motion_number
     pairs={motion_number(mid):mid for mid in ids if not mid.startswith(('mimp','ma_'))}
-    if not pairs or not path(root).exists():return {}
-    with closing(sqlite3.connect(path(root).as_uri()+'?mode=ro',uri=True,timeout=.15)) as db:
+    resolved = path(root).resolve()
+    if not pairs or not resolved.exists():return {}
+    with closing(sqlite3.connect(resolved.as_uri()+'?mode=ro',uri=True,timeout=.15)) as db:
         rows=db.execute('SELECT number,status FROM results WHERE version=? AND number IN ('+','.join('?' for _ in pairs)+')',[VERSION,*pairs])
         return {pairs[n]:status for n,status in rows}
 
 
 def summary(root):
-    if not path(root).exists():return dict(checked=0,scanned=0,target=0,state='not_started')
-    with closing(sqlite3.connect(path(root).as_uri()+'?mode=ro',uri=True,timeout=.15)) as db:
+    resolved = path(root).resolve()
+    if not resolved.exists():return dict(checked=0,scanned=0,target=0,state='not_started')
+    with closing(sqlite3.connect(resolved.as_uri()+'?mode=ro',uri=True,timeout=.15)) as db:
         counts=dict(db.execute('SELECT status,total FROM counts WHERE version=?',(VERSION,)))
         target,scanned,errors=db.execute('SELECT coalesce(sum(target),0),coalesce(sum(scanned),0),coalesce(sum(errors),0) FROM progress WHERE version=?',(VERSION,)).fetchone()
         worker=db.execute('SELECT state,updated,note FROM worker WHERE id=1').fetchone()

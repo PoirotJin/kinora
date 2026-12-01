@@ -1,5 +1,6 @@
 """Start/stop/status for the explicitly requested MotionFarm review service."""
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,27 @@ def scheme(secure):
     return 'https' if secure else 'http'
 
 
+def tls_san(host):
+    entries=[]
+    try:
+        ip=str(ipaddress.ip_address(host))
+    except ValueError:
+        entries.append('DNS:'+host)
+        if host=='localhost':entries.append('IP:127.0.0.1')
+    else:
+        entries.append('IP:'+ip)
+        if ':' not in ip:
+            entries.append('DNS:'+ip)
+    if 'DNS:localhost' not in entries:
+        entries.append('DNS:localhost')
+    return 'subjectAltName='+','.join(entries)
+
+
+def default_start_origins(host, port, secure=False):
+    from review_server import default_origins
+    return ','.join(default_origins(host, port, secure))
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=['start','stop','status','access-url','generate-tls'])
@@ -45,7 +67,7 @@ def main():
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-sha256','-days','825','-nodes',
             '-keyout',str(TLS_KEY),'-out',str(TLS_CERT),
             '-subj','/CN='+args.host,
-            '-addext','subjectAltName=IP:'+args.host+',DNS:'+args.host+',DNS:localhost'],check=True)
+            '-addext',tls_san(args.host)],check=True)
         os.chmod(TLS_CERT,0o600);os.chmod(TLS_KEY,0o600)
         print(json.dumps({'cert':str(TLS_CERT),'key':str(TLS_KEY)}));return
     cert=args.tls_cert or (TLS_CERT if TLS_CERT.exists() else None)
@@ -65,7 +87,7 @@ def main():
             probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             probe.bind((args.host,args.port))
         command=[sys.executable,'-u',str(ROOT/'scripts/review_server.py'),'--host',args.host,'--port',str(args.port)]
-        origin=args.origins or '%s://%s:%s'%(scheme(secure),args.host,args.port)
+        origin=args.origins or default_start_origins(args.host,args.port,secure)
         command.extend(['--origins',origin])
         if cert:
             command.extend(['--tls-cert',str(cert),'--tls-key',str(key or cert)])

@@ -53,6 +53,18 @@ class TransformTests(unittest.TestCase):
         with self.assertRaises(ValueError): ms.transform(arrays, 0, 90, float('nan'))
         with self.assertRaises(ValueError): ms.transform(arrays, 0, 90, 0.0, 500.0)
 
+    def test_rig_loads_from_bundled_human_rig_and_transform_preserves_nonzero_pivot(self):
+        from g2h.human_rig import load
+        rest, parents = ms.rig(Path('/nonexistent-project-root'))
+        expected_rest, expected_parents = load()
+        np.testing.assert_array_equal(rest, expected_rest)
+        np.testing.assert_array_equal(parents, expected_parents)
+        arrays, _, _ = walker()
+        pivot = np.array([0.3, 0.9, -0.2], dtype=np.float32)
+        shifted = dict(arrays, native_keypoints3d=arrays['native_keypoints3d'] + pivot)
+        out = ms.transform(shifted, 0, 60, 90.0, 0.0, 0.0)
+        np.testing.assert_allclose(out['native_keypoints3d'][:, 0], shifted['native_keypoints3d'][:60, 0], atol=1e-6)
+
 
 class JoinTests(unittest.TestCase):
     def parts(self, gap_z=1.0, turn=0.0):
@@ -100,6 +112,25 @@ class JoinTests(unittest.TestCase):
         self.assertEqual(len(joined['native_transl']), 150)
         self.assertIn('speed_warning', report)
         self.assertIn('至少需要', report['speed_warning'])
+
+    def test_cubic_splice_root_centered_motion_with_nonzero_rest_origin_has_no_seam_jump(self):
+        from g2h import cubic_splice
+        a, b, rest, parents = self.parts(gap_z=1.0)
+        rest_offset = rest.astype(np.float64) + np.array([0.0, 0.95, 0.0])
+        a_rc = dict(a, rest_joints=rest_offset.astype(np.float32), parents=parents,
+                    native_keypoints3d=(a['native_keypoints3d'] - a['native_keypoints3d'][:, :1]).astype(np.float32))
+        b_rc = dict(b, rest_joints=rest_offset.astype(np.float32), parents=parents,
+                    native_keypoints3d=(b['native_keypoints3d'] - b['native_keypoints3d'][:, :1]).astype(np.float32))
+        validate_motion(a_rc)
+        validate_motion(b_rc)
+        joined, report = cubic_splice.join(a_rc, b_rc, 24)
+        self.assertTrue(report['passed'], report)
+        self.assertLess(report['joint_step_m'], 0.15)
+        np.testing.assert_allclose(joined['native_keypoints3d'][:, 0],
+                                   np.broadcast_to(rest_offset[0], (len(joined['native_transl']), 3)), atol=1e-5)
+        expected_a = a_rc['native_keypoints3d'] - a_rc['native_keypoints3d'][:, :1] + rest_offset[0] + a_rc['native_transl'][:, None]
+        actual_a = joined['native_keypoints3d'][:60] + joined['native_transl'][:60, None]
+        np.testing.assert_allclose(actual_a, expected_a, atol=1e-5)
 
     def test_regenerated_gap_passes_existing_edit_seam_gates(self):
         a, b, rest, parents = self.parts(turn=45.0)

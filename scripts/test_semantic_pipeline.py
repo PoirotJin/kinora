@@ -125,19 +125,16 @@ class PipelineTests(unittest.TestCase):
             queue.submit.assert_not_called()
             self.assertIn('重试已停止',queue.update.call_args.kwargs['message'])
 
-    def test_robot_retry_blocks_fixed_upright_v4_and_preserves_robot_version(self):
+    def test_robot_retry_doubles_heading_weight_and_preserves_robot_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
-            batch=root/'exports/amp70_upright_v3'
-            batch.mkdir(parents=True)
-            (batch/'batch.json').write_text(json.dumps({'motions':[{'motion_id':'m000096vn'}]}))
             queue=MagicMock();queue.root=root
             row=dict(id='a'*32,owner='alice',motion_id='m000096vn',robot='unitree_g1_23dof',execution='{}')
             report=dict(status='fail',reasons=['要求后退'])
             with patch('review_access.active_account',return_value='user'):
                 semantic_retarget.retry_robot(queue,row,report)
-                queue.submit.assert_not_called()
-                self.assertIn('固定版本求解器',queue.update.call_args.kwargs['message'])
+                self.assertEqual(queue.submit.call_args.args[0]['parameters']['root_orientation_weight'],80.0)
+                self.assertIn('自动重试 2/3',queue.update.call_args.kwargs['message'])
                 custom_row=dict(id='d'*32,owner='alice',motion_id='m000096vn',robot='robot_'+'1'*32,
                                 execution=json.dumps({'custom_robot':{'version':'0'*64},'parameters':{}}))
                 semantic_retarget.retry_robot(queue,custom_row,report)

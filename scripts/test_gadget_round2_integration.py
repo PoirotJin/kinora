@@ -42,7 +42,11 @@ class Fixture:
   if row['status']=='done':return
   self.queue.update(jid,status='done',done=2,total=2)
   p=self.queue.folder/jid;p.mkdir(exist_ok=True);(p/'result.npz').write_bytes(b'synthetic fixture; no motion calculation')
-  (p/'quality.json').write_text(json.dumps(dict(version='robot-quality-v3',dynamics_required=False,export_allowed=True)))
+  from robot_dynamics import VERSION as DYN_VERSION, policy_fingerprint
+  (p/'quality.json').write_text(json.dumps(dict(
+      version='robot-quality-v3', export_allowed=True,
+      dynamics=dict(version=DYN_VERSION, passed=True, policy_sha256=policy_fingerprint()),
+  )))
   (p/'preview.json').write_text(json.dumps({'metadata':{'motion_id':row['motion_id'],'robot':row['robot'],'execution':json.loads(row['execution'])}}))
   seal(p,identity(self.root,row['motion_id'],row['robot'],row['execution']))
 

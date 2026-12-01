@@ -1,6 +1,6 @@
 'use strict';
 function decodePreview(buffer) {
-  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 16 || buffer.byteLength > 4000000) throw new Error('预览数据长度错误');
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 16 || buffer.byteLength > 6000000) throw new Error('预览数据长度错误');
   const bytes = new Uint8Array(buffer);
   const text = new TextDecoder();
   if (text.decode(bytes.subarray(0, 8)) !== 'MFPRV001') throw new Error('不支持的预览版本');

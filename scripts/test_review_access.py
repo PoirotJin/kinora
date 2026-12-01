@@ -43,10 +43,11 @@ class AccessTests(unittest.TestCase):
         return self.call('/api/custom',who,dict(request_id=key,description='Slowly crouch down and stand back up.',n=2,duration=8))
     def test_role_boundary_and_no_self_promotion(self):
         self.server.storage.status.return_value={'jobs':[],'next_after':None}
-        self.assertEqual(self.call('/api/storage'),(200,{'jobs':[],'next_after':None}))
-        self.server.storage.status.assert_called_once_with(0)
-        for path in ['/api/production','/api/monitor','/api/agent','/api/export','/api/users','/api/removed']:
+        for path in ['/api/storage','/api/storage/download?id=job1','/api/storage/archive?topic=walking&shard=0','/api/production','/api/monitor','/api/agent','/api/export','/api/users','/api/removed']:
             self.assertEqual(self.call(path)[0],403,path)
+        self.server.storage.status.assert_not_called();self.server.storage.download.assert_not_called()
+        self.assertEqual(self.call('/api/storage','jfc'),(200,{'jobs':[],'next_after':None}))
+        self.server.storage.status.assert_called_once_with(0)
         for path in ['/api/production/start','/api/production/stop','/api/production/schedule','/api/storage','/api/storage/package','/api/storage/settings','/api/storage/retry','/api/users','/api/motions/'+self.fixture.mid+'/remove']:
             self.assertEqual(self.call(path,body={'role':'admin'})[0],403,path)
         self.server.production.launch.assert_not_called()
@@ -259,6 +260,19 @@ class AccessTests(unittest.TestCase):
         request=urllib.request.Request(self.url+'/api/custom',headers=headers,data=json.dumps(dict(request_id='evil_job',description='Slowly crouch down and stand back up.',n=1,duration=8)).encode())
         with self.assertRaises(urllib.error.HTTPError) as exc: urllib.request.urlopen(request,timeout=5)
         self.assertEqual(exc.exception.code,403)
+
+    def test_relative_root_access_helpers(self):
+        import os
+        from pathlib import Path
+        from review_access import active_account,hidden,owners_map
+        previous=os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.assertEqual(active_account(Path('.'),'alice'),'user')
+            self.assertEqual(hidden(Path('.'),[self.fixture.mid]),set())
+            self.assertIsInstance(owners_map(Path('.'),[self.fixture.mid]),dict)
+        finally:
+            os.chdir(previous)
 
 
 if __name__=='__main__':unittest.main()

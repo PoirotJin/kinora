@@ -259,6 +259,25 @@ class QueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "场景生成结果缺少匹配的验收记录"):
             run_collect(req_no_att, dict(updated_arrays, scene_spec_json=human_interaction.encode(eff_no_att)))
 
+    def test_enqueue_reports_exact_counts_and_non_negative_duplicates_with_stats_trigger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = subprocess.run(self.command(tmp, "enqueue", "--text", "Stand still.", "--seeds", "1", "2"),
+                                   check=True, capture_output=True, text=True, timeout=10)
+            self.assertEqual(json.loads(first.stdout), {"enqueued": 2, "duplicates": 0})
+            second = subprocess.run(self.command(tmp, "enqueue", "--text", "Stand still.", "--seeds", "1", "2", "3"),
+                                    check=True, capture_output=True, text=True, timeout=10)
+            self.assertEqual(json.loads(second.stdout), {"enqueued": 1, "duplicates": 2})
+            third = subprocess.run(self.command(tmp, "enqueue", "--text", "Stand still.", "--seeds", "1", "2", "3"),
+                                   check=True, capture_output=True, text=True, timeout=10)
+            self.assertEqual(json.loads(third.stdout), {"enqueued": 0, "duplicates": 3})
+            db = connect(tmp)
+            try:
+                trig = db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='task_count_insert'").fetchone()
+                self.assertIsNotNone(trig)
+                self.assertEqual(db.execute("SELECT total FROM task_state_counts WHERE state='pending'").fetchone()[0], 3)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

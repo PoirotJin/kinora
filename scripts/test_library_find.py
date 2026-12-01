@@ -470,6 +470,23 @@ class LibraryFindHTTP(unittest.TestCase):
         self.server.auth.kick('alice')
         self.assertEqual(self.call('/api/library/find')[0], 401)
 
+    def test_empty_root_without_prompts_db_returns_empty_results(self):
+        from pathlib import Path
+        import tempfile
+        from review_server import Store
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / 'topics.json'
+            config.write_text(json.dumps({'topics': [{'id': 'walking', 'name': 'Walking', 'target': 10}]}))
+            empty_store = Store(root, config, self.fixture.store.assets)
+            user = {'username': 'alice', 'role': 'user'}
+            for query in ({}, {'q': ['turn left']}, {'topic': ['walking']}):
+                result = find(empty_store, user, query)
+                self.assertEqual(result['items'], [])
+                self.assertEqual(result['total'], 0)
+                self.assertIsNone(result['next_after'])
+            self.assertFalse((root / 'prompts.sqlite3').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -8,13 +8,18 @@ class Harness:
         self.worker_id = worker_id or new_id('worker')
         self.driver_id = driver_id or getattr(driver, 'identity', driver.__class__.__name__)
 
-    def advance(self, owner, task_id, *, reconcile_only=False, before_first_operation=False):
+    def advance(self, owner, task_id, *, reconcile_only=False, before_first_operation=False, takeover=False):
         task = self.store.get_task(owner, task_id)
         if task['status'] in TERMINAL_TASKS or task['status'] in {'waiting_user', 'awaiting_review', 'budget_exhausted'}:
             return task
-        lease = self.store.claim(owner, task_id, self.worker_id, decision_owner=self.driver_id)
+        lease = self.store.claim(owner, task_id, self.worker_id, decision_owner=self.driver_id,
+                                 require_runnable=True, reconcile_only=reconcile_only, takeover=takeover)
+        if lease is None:
+            return self.store.get_task(owner, task_id)
         try:
             task = self.store.get_task(owner, task_id)
+            if task['status'] in TERMINAL_TASKS or task['status'] in {'waiting_user', 'awaiting_review', 'budget_exhausted'}:
+                return task
             if before_first_operation and (task['status'] != 'ready' or task['operations']):
                 return task
             pending = [op for op in task['operations'] if op['status'] in {'submitting', 'waiting', 'unknown'}]

@@ -8,7 +8,7 @@
 
 ## 正式版发布流程（`publish-release.yml`）
 
-1. 在私有仓库 `PoirotJin/MotionFarm` 的发布分支（如 `release/kinora-v1.0.3`）更新版本并运行 **Build public Kinora desktop packages (macOS & Ubuntu)**，下载产出的 `kinora_<version>_universal.dmg` 与 `kinora_<version>_amd64.deb`。
+1. 在私有仓库 `PoirotJin/MotionFarm` 的发布分支（如 `release/kinora-v1.0.4`）更新版本并运行 **Build public Kinora desktop packages (macOS & Ubuntu)**，下载产出的 `kinora_<version>_universal.dmg` 与 `kinora_<version>_amd64.deb`。
 2. 在公开仓库 `PoirotJin/kinora` 创建一个私有草稿 Release（标签 `kinora-staging-<version>`），上传预编译的 `kinora_<version>_universal.dmg`、`kinora_<version>_amd64.deb` 以及可选的 `kinora_retarget_accel-*.whl`，记下草稿 Release ID。
 3. 将脱敏后的服务端源码更新推送到 `PoirotJin/kinora` 的 `main` 分支（确保不含 `desktop/`），再运行 Actions 工作流 **Publish Kinora release (sanitized server + prebuilt macOS & Ubuntu desktop)**（`publish-release.yml`），填入 `staging_draft_id`。
 4. 工作流会自动确认仓库与源码包中不含 `desktop/`，通过 `tools/package_server.py` 打包脱敏 `kinora-server-<version>.zip`，使用 `tools/release_gate.py` 扫描全部服务端源码与桌面安装包（检查受保护 IP、明文凭据及二进制内嵌资源），通过受保护环境 `kinora-release-signing` 签署 `KINORA-RELEASE-GATE.json` / `.sig`，复核附件 SHA-256 后公开不可变 Release。

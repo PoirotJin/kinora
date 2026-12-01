@@ -43,6 +43,11 @@ def _compress_trajectory(centers, must_keep, max_points=128):
         indices = list(range(frames))
     else:
         kept = sorted({i for i in must_keep if 0 <= i < frames} | {0, frames - 1})
+        if len(kept) > max_points:
+            interior = kept[1:-1]
+            keep_n = max_points - 2
+            pick = [interior[round(k * (len(interior) - 1) / (keep_n - 1))] for k in range(keep_n)] if keep_n > 1 else []
+            kept = [kept[0], *pick, kept[-1]]
         while len(kept) < max_points:
             interp = np.column_stack([
                 np.interp(np.arange(frames), kept, centers[kept, ax]) for ax in range(3)
@@ -72,24 +77,119 @@ def _clear_torso_if_needed(center, world_frame, obj, fwd_xz):
     return center
 
 
+def _validate_object_entry(obj):
+    if not isinstance(obj, dict) or not {'id', 'center_m', 'size_m', 'heading_deg'} <= set(obj):
+        raise ValueError('场景物体缺少必要几何字段')
+    if not isinstance(obj['id'], str) or not obj['id']:
+        raise ValueError('无效的场景物体编号')
+    for field, low in (('center_m', -100.0), ('size_m', 0.01)):
+        raw = obj[field]
+        if not isinstance(raw, (list, tuple, np.ndarray)) or len(raw) != 3 or any(isinstance(v, bool) for v in raw):
+            raise ValueError('场景物体几何字段无效')
+        try:
+            vec = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('场景物体几何字段无效') from exc
+        if vec.shape != (3,) or not np.isfinite(vec).all():
+            raise ValueError('场景物体几何字段无效')
+        if field == 'size_m' and float(vec.min()) < low:
+            raise ValueError('场景物体尺寸过小')
+    heading = obj['heading_deg']
+    if isinstance(heading, bool) or not isinstance(heading, (int, float)) or not np.isfinite(float(heading)):
+        raise ValueError('场景物体朝向无效')
+
+
 def couple_grasped_objects(arrays, scene, rest, parents):
     """Couple grasped objects and wrists over each attachment window with < 1 mm slip."""
+    if not isinstance(arrays, dict) or not {'native_keypoints3d', 'native_transl', 'smpl_poses'} <= set(arrays):
+        raise ValueError('动作数据缺少必要字段')
+    if not isinstance(scene, dict) or not isinstance(scene.get('objects'), list):
+        raise ValueError('场景配置必须包含物体列表')
     rest = np.asarray(rest, dtype=np.float64)
     parents = np.asarray(parents, dtype=int)
     updated_arrays = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in arrays.items()}
     updated_scene = copy.deepcopy(scene)
     frames = len(updated_arrays['native_transl'])
     attachments = updated_scene.get('attachments', [])
+    if not isinstance(attachments, list):
+        raise ValueError('无效的物体绑定列表')
     if not attachments:
         updated_arrays['scene_spec_json'] = human_interaction.encode(updated_scene)
         return updated_arrays, updated_scene, {
             'version': VERSION, 'coupled': 0, 'max_slip_m': 0.0, 'attachments': []
         }
 
-    obj_map = {obj['id']: obj for obj in updated_scene['objects']}
-    audits = []
+    obj_map = {}
+    for obj in updated_scene['objects']:
+        _validate_object_entry(obj)
+        if obj['id'] in obj_map:
+            raise ValueError('重复的场景物体编号')
+        obj_map[obj['id']] = obj
     for att in attachments:
-        obj = obj_map[att['object_id']]
+        if not isinstance(att, dict) or not {'object_id', 'start_frame', 'end_frame', 'mode', 'joints', 'anchors_m'} <= set(att):
+            raise ValueError('物体绑定项缺少必要字段')
+        if att['object_id'] not in obj_map:
+            raise ValueError(f'未找到绑定物体：{att["object_id"]}')
+        sf, ef = att['start_frame'], att['end_frame']
+        if isinstance(sf, bool) or isinstance(ef, bool) or type(sf) is not int or type(ef) is not int or not 0 <= sf < ef <= frames:
+            raise ValueError('无效的绑定帧区间')
+        joints = att['joints']
+        anchors = att['anchors_m']
+        if (not isinstance(joints, (list, tuple)) or not 1 <= len(joints) <= 2
+                or any(type(j) is not int or not 0 <= j < 52 for j in joints)):
+            raise ValueError('无效的绑定关节列表')
+        if not isinstance(anchors, (list, tuple)) or len(anchors) != len(joints):
+            raise ValueError('无效的绑定锚点列表')
+        for anchor in anchors:
+            if not isinstance(anchor, (list, tuple, np.ndarray)) or len(anchor) != 3 or any(isinstance(v, bool) for v in anchor):
+                raise ValueError('无效的绑定锚点坐标')
+            try:
+                av = np.asarray(anchor, dtype=np.float64)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('无效的绑定锚点坐标') from exc
+            if av.shape != (3,) or not np.isfinite(av).all():
+                raise ValueError('无效的绑定锚点坐标')
+    try:
+        orig_centers_map = {
+            oid: human_interaction.object_centers(obj, frames).astype(np.float64, copy=True)
+            for oid, obj in obj_map.items()
+        }
+    except (TypeError, ValueError, KeyError, IndexError) as exc:
+        raise ValueError('场景物体轨迹无效') from exc
+    orig_has_track = {
+        oid: ('trajectory' in obj and len(obj['trajectory']) > 1)
+        for oid, obj in obj_map.items()
+    }
+    working_centers = {oid: centers.copy() for oid, centers in orig_centers_map.items()}
+    must_keep_map = {oid: {0, frames - 1} for oid in obj_map}
+    for kf in updated_scene.get('keyframes', []):
+        oid = kf.get('object_id')
+        if oid in must_keep_map:
+            must_keep_map[oid].add(int(kf['frame']))
+
+    ordered = sorted(
+        enumerate(attachments),
+        key=lambda pair: (int(pair[1]['start_frame']), int(pair[1]['end_frame']), pair[0]),
+    )
+    by_obj_order = {}
+    for orig_idx, att in ordered:
+        by_obj_order.setdefault(att['object_id'], []).append((orig_idx, int(att['start_frame'])))
+    next_start_by_orig = {}
+    for items in by_obj_order.values():
+        for pos, (orig_idx, _) in enumerate(items):
+            next_start_by_orig[orig_idx] = items[pos + 1][1] if pos + 1 < len(items) else None
+
+    last_end_by_obj = {}
+    last_end_by_joint = {}
+    touched_objects = []
+    touched_set = set()
+
+    for orig_idx, att in ordered:
+        oid = att['object_id']
+        obj = obj_map[oid]
+        if oid not in touched_set:
+            touched_set.add(oid)
+            touched_objects.append(oid)
         start_frame = int(att['start_frame'])
         end_frame = int(att['end_frame'])
         mode = att['mode']
@@ -101,8 +201,8 @@ def couple_grasped_objects(arrays, scene, rest, parents):
 
         world = _world_joints(updated_arrays, rest)
         fwd_xz = _pelvis_forward_xz(world)
-        orig_centers = human_interaction.object_centers(obj, frames).copy()
-        guide = orig_centers.copy()
+        cur_centers = working_centers[oid]
+        guide = cur_centers.copy()
 
         shoulders = [int(parents[parents[w]]) for w in joints]
         elbows = [int(parents[w]) for w in joints]
@@ -111,9 +211,9 @@ def couple_grasped_objects(arrays, scene, rest, parents):
         r_max = min(u + l for u, l in zip(uppers, lowers)) - 2e-3
         r_min = max(abs(u - l) for u, l in zip(uppers, lowers)) + 2e-3
 
-        has_track = 'trajectory' in obj and len(obj['trajectory']) > 1
+        has_track = orig_has_track[oid]
         start_pivots = [world[start_frame, s] - ra for s, ra in zip(shoulders, rot_anchors)]
-        base_start = _project_reachable(orig_centers[start_frame], start_pivots, r_min, r_max)
+        base_start = _project_reachable(cur_centers[start_frame], start_pivots, r_min, r_max)
         orig_mid_start = world[start_frame, list(joints)].mean(axis=0)
 
         for f in range(start_frame, end_frame):
@@ -127,32 +227,50 @@ def couple_grasped_objects(arrays, scene, rest, parents):
                 c = base_start + (orig_mid - orig_mid_start)
                 c = _clear_torso_if_needed(c, world[f], obj, fwd_xz[f])
             else:
-                c = orig_centers[f].copy()
+                c = cur_centers[f].copy()
             guide[f] = _project_reachable(c, pivots, r_min, r_max)
 
         guide_obj = dict(
             obj,
             trajectory=[{'frame': int(f), 'center_m': guide[f].tolist()} for f in range(frames)],
         )
-        updated_arrays = carry_grip.fit_window(
-            updated_arrays, guide_obj, start_frame, end_frame, anchors, rest, parents,
-            ramp_frames=8, joints=joints,
-        )
+        prev_end = max([last_end_by_obj.get(oid, 0), *(last_end_by_joint.get(j, 0) for j in joints)])
+        in_ramp = min(8, max(0, start_frame - prev_end))
+        if in_ramp == 8 or end_frame >= frames:
+            updated_arrays = carry_grip.fit_window(
+                updated_arrays, guide_obj, start_frame, end_frame, anchors, rest, parents,
+                ramp_frames=in_ramp, joints=joints,
+            )
+        else:
+            in_fit = carry_grip.fit_window(
+                updated_arrays, guide_obj, start_frame, end_frame, anchors, rest, parents,
+                ramp_frames=in_ramp, joints=joints,
+            )
+            out_fit = carry_grip.fit_window(
+                updated_arrays, guide_obj, start_frame, end_frame, anchors, rest, parents,
+                ramp_frames=8, joints=joints,
+            )
+            for key in ('smpl_poses', 'native_keypoints3d', 'native_rot6d'):
+                if key in in_fit and key in out_fit:
+                    in_fit[key][end_frame:] = out_fit[key][end_frame:]
+            updated_arrays = in_fit
         world = _world_joints(updated_arrays, rest)
 
-        new_centers = orig_centers.copy()
         for f in range(start_frame, end_frame):
             if len(joints) == 2:
                 hand_mid = 0.5 * (world[f, joints[0]] + world[f, joints[1]])
             else:
                 hand_mid = world[f, joints[0]]
-            new_centers[f] = hand_mid - mean_rot_anchor
-        if end_frame < frames:
-            last_pos = new_centers[end_frame - 1].copy()
+            cur_centers[f] = hand_mid - mean_rot_anchor
+
+        next_start = next_start_by_orig[orig_idx]
+        hold_end = min(frames, next_start) if next_start is not None else frames
+        if end_frame < hold_end:
+            last_pos = cur_centers[end_frame - 1].copy()
             if mode == 'place':
                 floor_y = float(obj['size_m'][1]) / 2.0
-                drop_len = min(15, frames - end_frame)
-                for k in range(frames - end_frame):
+                drop_len = min(15, hold_end - end_frame)
+                for k in range(hold_end - end_frame):
                     f = end_frame + k
                     if k < drop_len:
                         u = (k + 1) / float(drop_len)
@@ -160,49 +278,76 @@ def couple_grasped_objects(arrays, scene, rest, parents):
                         y = last_pos[1] * (1.0 - s) + floor_y * s
                     else:
                         y = floor_y
-                    new_centers[f] = [last_pos[0], y, last_pos[2]]
+                    cur_centers[f] = [last_pos[0], y, last_pos[2]]
             else:
-                new_centers[end_frame:] = last_pos
+                cur_centers[end_frame:hold_end] = last_pos
+            if not has_track and hold_end < frames:
+                cur_centers[hold_end:] = cur_centers[hold_end - 1]
+        elif not has_track and end_frame < frames:
+            cur_centers[end_frame:] = cur_centers[end_frame - 1]
 
-        if start_frame == 0:
-            obj['center_m'] = [round(float(v), 6) for v in new_centers[0]]
+        must_keep_map[oid].update({
+            max(0, start_frame - 1), start_frame, end_frame - 1,
+            min(frames - 1, end_frame),
+        })
+        if mode == 'place' and end_frame < hold_end:
+            must_keep_map[oid].update(range(end_frame, min(hold_end, end_frame + 16)))
+
+        last_end_by_obj[oid] = max(last_end_by_obj.get(oid, 0), end_frame)
+        for j in joints:
+            last_end_by_joint[j] = max(last_end_by_joint.get(j, 0), end_frame)
+
+    for oid in touched_objects:
+        obj = obj_map[oid]
+        centers = working_centers[oid]
+        if any(att['object_id'] == oid and int(att['start_frame']) == 0 for att in attachments):
+            obj['center_m'] = [round(float(v), 6) for v in centers[0]]
         else:
             obj['center_m'] = [round(float(v), 6) for v in obj['center_m']]
-            new_centers[0] = np.asarray(obj['center_m'], dtype=np.float64)
-
-        must_keep = {0, max(0, start_frame - 1), start_frame, end_frame - 1,
-                     min(frames - 1, end_frame), frames - 1}
-        must_keep.update(
-            int(kf['frame']) for kf in updated_scene.get('keyframes', [])
-            if kf.get('object_id') == obj['id']
-        )
-        if mode == 'place' and end_frame < frames:
-            must_keep.update(range(end_frame, min(frames, end_frame + 16)))
-        track = _compress_trajectory(new_centers, must_keep, max_points=128)
+            centers[0] = np.asarray(obj['center_m'], dtype=np.float64)
+        track = _compress_trajectory(centers, must_keep_map[oid], max_points=128)
         track[0] = {'frame': 0, 'center_m': list(obj['center_m'])}
         obj['trajectory'] = track
 
         actual = human_interaction.object_centers(obj, frames)
+        box_rot = Rotation.from_euler('y', obj['heading_deg'], degrees=True)
         box_inv = box_rot.inv()
         for kf in updated_scene.get('keyframes', []):
-            if kf.get('object_id') != obj['id']:
+            if kf.get('object_id') != oid:
                 continue
             f = int(kf['frame'])
-            orig_world = orig_centers[f] + box_rot.apply(kf['pelvis_offset_m'])
+            orig_world = orig_centers_map[oid][f] + box_rot.apply(kf['pelvis_offset_m'])
             new_offset = box_inv.apply(orig_world - actual[f])
             kf['pelvis_offset_m'] = [round(float(v), 6) for v in new_offset]
+
+    final_world = _world_joints(updated_arrays, rest)
+    final_centers = {
+        oid: human_interaction.object_centers(obj, frames)
+        for oid, obj in obj_map.items()
+    }
+    audits = []
+    for att in attachments:
+        oid = att['object_id']
+        obj = obj_map[oid]
+        start_frame = int(att['start_frame'])
+        end_frame = int(att['end_frame'])
+        joints = tuple(int(j) for j in att['joints'])
+        anchors = np.asarray(att['anchors_m'], dtype=np.float64)
+        box_rot = Rotation.from_euler('y', obj['heading_deg'], degrees=True)
+        rot_anchors = box_rot.apply(anchors)
+        actual = final_centers[oid]
         slips = [
-            np.linalg.norm(world[start_frame:end_frame, j] - (actual[start_frame:end_frame] + ra), axis=1)
+            np.linalg.norm(final_world[start_frame:end_frame, j] - (actual[start_frame:end_frame] + ra), axis=1)
             for j, ra in zip(joints, rot_anchors)
         ]
         combined = np.concatenate(slips)
         max_slip = float(combined.max())
         mean_slip = float(combined.mean())
         audits.append({
-            'object_id': obj['id'],
+            'object_id': oid,
             'start_frame': start_frame,
             'end_frame': end_frame,
-            'mode': mode,
+            'mode': att['mode'],
             'joints': list(joints),
             'max_slip_m': max_slip,
             'mean_slip_m': mean_slip,
@@ -255,14 +400,22 @@ def _detect_grasp_window(world, fwd_xz):
 
 def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
     """Attach a dynamic object to a free-text or video-extracted motion and return report."""
+    if not isinstance(arrays, dict) or not {'native_keypoints3d', 'native_transl', 'smpl_poses'} <= set(arrays):
+        raise ValueError('动作数据缺少必要字段')
     rest_arr = np.asarray(rest, dtype=np.float64)
     parents_arr = np.asarray(parents, dtype=np.int32)
-    if not isinstance(objects, list) or not 1 <= len(objects) <= 16:
+    if not isinstance(objects, list) or not 1 <= len(objects) <= 16 or not all(isinstance(o, dict) for o in objects):
         raise ValueError('物体列表需要 1–16 个物体')
     if not isinstance(attachment_spec, dict) or 'object_id' not in attachment_spec:
         raise ValueError('attachment_spec 需要包含 object_id')
 
     objs = copy.deepcopy(objects)
+    seen_ids = set()
+    for item in objs:
+        _validate_object_entry(item)
+        if item['id'] in seen_ids:
+            raise ValueError('重复的场景物体编号')
+        seen_ids.add(item['id'])
     frames = len(arrays['native_transl'])
     if frames < 30:
         raise ValueError('物体响应绑定至少需要 30 帧（1 秒）动作')
@@ -283,6 +436,18 @@ def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
 
     start_frame = attachment_spec.get('start_frame')
     end_frame = attachment_spec.get('end_frame')
+    if isinstance(start_frame, bool) or isinstance(end_frame, bool):
+        raise ValueError('无效的抓取帧区间')
+    if start_frame is not None:
+        try:
+            start_frame = int(start_frame)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('无效的抓取帧区间') from exc
+    if end_frame is not None:
+        try:
+            end_frame = int(end_frame)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('无效的抓取帧区间') from exc
     auto_detect = bool(attachment_spec.get('auto_detect', True))
     if start_frame is None or end_frame is None:
         det_start, det_end = (_detect_grasp_window(world, fwd_xz) if auto_detect
@@ -291,8 +456,6 @@ def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
             start_frame = det_start if (end_frame is None or det_start < end_frame) else min(det_start, end_frame - 1)
         if end_frame is None:
             end_frame = det_end if det_end > start_frame else max(det_end, start_frame + 1)
-    start_frame = int(start_frame)
-    end_frame = int(end_frame)
     if not 0 <= start_frame < end_frame <= frames:
         raise ValueError('无效的抓取帧区间')
 
@@ -377,12 +540,19 @@ def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
         from .human_interaction_repair import _repair
         repaired, _, _ = _repair(updated_arrays, updated_scene, rest_arr, parents_arr, lift_feet=True)
         if repaired is not updated_arrays:
-            repaired_report = human_interaction.report(repaired, updated_scene, rest_arr, parents_arr)
+            repaired_arrays, repaired_scene, repaired_audit = couple_grasped_objects(
+                repaired, updated_scene, rest_arr, parents_arr
+            )
+            repaired_arrays['rest_joints'] = rest_arr.astype(np.float32)
+            repaired_arrays['parents'] = parents_arr.astype(np.int32)
+            repaired_arrays['scene_spec_json'] = human_interaction.encode(repaired_scene)
+            repaired_report = human_interaction.report(repaired_arrays, repaired_scene, rest_arr, parents_arr)
             if repaired_report['max_skeleton_penetration_m'] < report_dict['max_skeleton_penetration_m']:
-                updated_arrays = repaired
-                updated_arrays['rest_joints'] = rest_arr.astype(np.float32)
-                updated_arrays['parents'] = parents_arr.astype(np.int32)
-                updated_arrays['scene_spec_json'] = human_interaction.encode(updated_scene)
+                human_interaction.check(repaired_scene, frames)
+                validate_motion(repaired_arrays)
+                updated_arrays = repaired_arrays
+                updated_scene = repaired_scene
+                audit = repaired_audit
                 report_dict = repaired_report
     report_dict['object_response'] = audit
     return updated_arrays, updated_scene, report_dict

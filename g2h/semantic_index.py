@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -14,6 +15,7 @@ MODEL = 'text-embedding-v4'
 DIMENSIONS = 512
 BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 _CACHE = OrderedDict()
+_CACHE_LOCK = threading.RLock()
 _CACHE_BYTES = 2 * 1024 * 1024 * 1024
 _SNAPSHOT_BATCH = 256
 _SNAPSHOT_SECONDS = 60
@@ -169,6 +171,9 @@ def nearest(db, root, topic, vectors, top_k=5):
     if not config:
         raise ValueError('Embeddings have not been configured')
     model, dimensions = config
+    vectors = list(vectors)
+    if not vectors:
+        return []
     query = np.stack([normalized_vector(v,dimensions) for v in vectors])
     faiss = faiss_module()
     directory = Path(root)/'vector_indexes'
@@ -178,7 +183,8 @@ def nearest(db, root, topic, vectors, top_k=5):
     with (directory/(name+'.lock')).open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         stamp = path.stat().st_mtime_ns if path.exists() else None
-        cached = _CACHE.pop(str(path),None)
+        with _CACHE_LOCK:
+            cached = _CACHE.pop(str(path),None)
         if cached and cached[0] == stamp:
             _, index, cursor, _, persisted, saved_at = cached
         elif path.exists():
@@ -241,10 +247,13 @@ def nearest(db, root, topic, vectors, top_k=5):
         # 256 MiB cliff. The soft budget evicts other topics; at least the current
         # index stays cached. SQL replay makes dirty cache eviction safe.
         size = int(index.ntotal)*(dimensions*4+192)+65536
-        _CACHE[str(path)] = (path.stat().st_mtime_ns if path.exists() else None,
-                             index,cursor,size,persisted,saved_at)
-        while len(_CACHE)>1 and sum(c[3] for c in _CACHE.values()) > _CACHE_BYTES:
-            _CACHE.popitem(last=False)
+        cache_key = str(path)
+        cache_stamp = path.stat().st_mtime_ns if path.exists() else None
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = (cache_stamp, index, cursor, size, persisted, saved_at)
+            _CACHE.move_to_end(cache_key)
+            while len(_CACHE)>1 and sum(c[3] for c in _CACHE.values()) > _CACHE_BYTES:
+                _CACHE.popitem(last=False)
         if not index.ntotal:
             return [[] for _ in vectors]
         distances, labels = index.search(query,min(top_k,index.ntotal))

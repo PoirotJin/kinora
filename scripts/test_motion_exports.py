@@ -646,4 +646,17 @@ class Exports(unittest.TestCase):
                     with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
                         self.assertIsNone(archive.testzip())
 
+    def test_bvh_export_falls_back_to_bundled_human_rig_without_third_party(self):
+        import tempfile
+        arrays, _, _ = fixture(8)
+        plain = {k: arrays[k] for k in ('fps', 'native_keypoints3d', 'native_transl', 'smpl_poses')}
+        buffer = io.BytesIO()
+        np.savez_compressed(buffer, **plain)
+        raw_npz = buffer.getvalue()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = SimpleNamespace(root=Path(tmp), legacy=None, download=lambda user, mid: raw_npz)
+            bvh_bytes = export_one(service, {'username': 'alice'}, 'ma_' + '1' * 32, 'bvh')
+        self.assertIn(b'Frames: 8', bvh_bytes)
+        self.assertIn(b'J0_pelvis', bvh_bytes)
+
 if __name__=='__main__':unittest.main()

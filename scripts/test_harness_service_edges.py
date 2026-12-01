@@ -130,6 +130,29 @@ class HarnessServiceEdgeTests(unittest.TestCase):
         result = self.service.detail(self.user, task['id'])
         self.assertEqual([r['text'] for r in result['requirements']], ['Move slower'])
 
+    def test_repair_status_and_repair_work_on_server_driver_task(self):
+        task = self.create()
+        registry = ToolRegistry()
+        reconciled = []
+        registry.register(Tool('edit_motion', 'Edit', {'type': 'object', 'properties': {'prompt': {'type': 'string'}}},
+            lambda *a: {'state': 'waiting', 'handle': {'kind': 'local_edit', 'request_id': 'hedit_1'}},
+            reconcile=lambda *a: reconciled.append(1) or {'state': 'succeeded'}))
+        class ServerDriver:
+            identity = 'server:test-model'
+            cost_upper_bound_usd = 0.0
+            def next_action(self, *args):
+                return {'kind': 'tool', 'tool': 'edit_motion', 'arguments': {'prompt': 'A person waves.'}}
+        service = HarnessService(self.root, driver=ServerDriver(), assets=Assets(self.root))
+        with mock.patch.object(service, '_registry', return_value=registry):
+            waiting = service.advance(self.user, task['id'])
+            self.assertEqual(waiting['status'], 'waiting')
+            polled = service.repair_status(self.user, task['id'])
+            self.assertEqual(reconciled, [1])
+            self.assertEqual(polled['status'], 'ready')
+            repaired = service.repair(self.user, task['id'], {'request_id': 'repair-takeover-1', 'prompt': 'A person waves again.'})
+            self.assertEqual(repaired['status'], 'waiting')
+            self.assertTrue(any(e['kind'] == 'decision_driver_takeover' for e in repaired['events']))
+
 
 if __name__ == '__main__':
     unittest.main()

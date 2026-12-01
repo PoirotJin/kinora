@@ -21,6 +21,7 @@ def detail(store, mid, user):
         # Imports are validated at 30 FPS on upload. Read only the small NPY
         # header for duration; searching must not load every motion array.
         import numpy as np
+        from retarget_limits import MAX_FRAMES
         path=store.root/'review/gadget/imports'/(mid+'.npz')
         try:
             with zipfile.ZipFile(path) as archive,archive.open('native_transl.npy') as stream:
@@ -32,7 +33,7 @@ def detail(store, mid, user):
                 else:
                     raise ValueError('Unsupported NPY version')
                 shape, _, _ = header(stream)
-                if len(shape) != 2 or shape[1] != 3 or not 2 <= shape[0] <= 720:
+                if len(shape) != 2 or shape[1] != 3 or not 2 <= shape[0] <= MAX_FRAMES:
                     raise ValueError('Invalid translation array dimensions')
         except (ValueError, KeyError, OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
             raise ValueError('导入动作的源 NPZ 无法读取，请检查文件是否丢失或损坏。') from exc
@@ -191,11 +192,12 @@ def source_npz(store, mid, user):
         motion=Imports(store.root).read(mid,user['username'])['motion']
     else:
         with closing(store.catalog()) as db:motion=read_motion(db,store.root,mid)['motion']
-    from gadget_imports import FIELDS,MAX_BYTES,validate_npz
+    from gadget_imports import FIELDS,OPTIONAL,MAX_BYTES,validate_npz
     import numpy as np
     if not FIELDS.issubset(motion):raise ValueError('该动作缺少完整 HY SMPL-H 字段，无法导出可重定向的源 NPZ')
-    arrays={k:np.asarray(motion[k]) for k in FIELDS}
-    if any(a.dtype.kind not in 'fi' for a in arrays.values()) or sum(a.nbytes for a in arrays.values())>MAX_BYTES:
+    keys=FIELDS|(OPTIONAL&set(motion))
+    arrays={k:np.asarray(motion[k]) for k in keys}
+    if any(a.dtype.kind not in ('u' if k=='scene_spec_json' else 'iu' if k=='parents' else 'fi') for k,a in arrays.items()) or sum(a.nbytes for a in arrays.values())>MAX_BYTES:
         raise ValueError('源动作超出数值 NPZ 导出限制')
     output=io.BytesIO();np.savez_compressed(output,**arrays);raw=output.getvalue()
     validate_npz(raw)

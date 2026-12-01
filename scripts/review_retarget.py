@@ -182,7 +182,7 @@ class Retarget:
         removed = hidden(self.root, list({row['motion_id'] for row in rows}))
         managed = defaultdict(set)
         for row in rows:
-            if row['status'] == 'done' and (row['motion_id'] or '').startswith('ma_'):
+            if (row['motion_id'] or '').startswith('ma_'):
                 managed[row['owner']].add(row['motion_id'])
         ledger = _candidate_ledger(self.root) if managed else None
         quarantined = set()
@@ -229,6 +229,8 @@ class Retarget:
                 row['export_reason'] = '此历史轨迹尚未通过当前验收，请进入精修重新验收'
         else:
             row['export_verified'] = False
+            if source_quarantined:
+                row['export_reason'] = '源动作已标记为隔离候选，无法正式导出此轨迹。'
         mid = row.get('motion_id') or ''
         info = {'motion_id': mid}
         if mid.startswith('ma_'):
@@ -384,6 +386,8 @@ class Retarget:
         from robot_repair import draft_npz,repair_source
         row=self.get(key,user)
         check(self.root,row['motion_id'])
+        if row.get('source_quarantined'):
+            raise ValueError(row.get('export_reason') or '源动作已标记为隔离候选，无法正式导出此轨迹。')
         repair=repair_source(self.folder/key,row,user)
         if repair is None:raise ValueError('此作业没有可下载的待修复轨迹')
         return draft_npz(repair[0],row,repair[1])
@@ -588,15 +592,9 @@ class Retarget:
             reservation=ticket
             capacity_context=capacity_reservation(self.root,20_000_000,'retarget:'+key)
             capacity_budget=capacity_context.__enter__()
-            python=PROJECT/'.retarget-venv/bin/python'
-            engine='gadget_retarget_engine.py' if row['motion_id'].startswith(('mimp','ma_')) else 'retarget_engine.py'
-            if row['robot'].startswith('robot_'):engine='custom_robot_engine.py'
-            if engine=='retarget_engine.py' and os.environ.get('KINORA_DISABLE_FAST_RETARGET') != '1':
-                _exec=json.loads(row['execution'])
-                if not _exec.get('preset') and not _exec.get('parent_job_id') and _exec.get('parameters',{}) == __import__('retarget_parameters').validate({}):
-                    from retarget_cache import has_fast_engine
-                    if has_fast_engine():
-                        engine='fast_retarget_engine.py'
+            from retarget_cache import engine_for, retarget_python
+            python=retarget_python()
+            engine=engine_for(self.root,row['motion_id'],row['robot'],row['execution'])
             command=[str(python),str(PROJECT/'scripts/retarget_dispatch.py'),engine,'--root',str(self.root),'--job',key,'--motion',row['motion_id'],'--robot',row['robot']]
             with open(folder/'engine.log','w') as log:
                 active_account(self.root,row['owner'])
@@ -629,6 +627,15 @@ class Retarget:
             elif not (folder/'result.npz').is_file() or not (folder/'preview.json').is_file():
                 self.update(key,status='failed',message='结果文件不完整')
             else:
+                semantic_path=folder/'semantic.json'
+                try:
+                    semantic=json.loads(semantic_path.read_text()) if semantic_path.is_file() else {}
+                except (OSError,ValueError):
+                    semantic={}
+                if isinstance(semantic,dict) and semantic.get('status')=='fail' and not row['robot'].startswith('robot_'):
+                    from semantic_retarget import retry_robot
+                    retry_robot(self,row,semantic)
+                    return
                 if context:
                     try:
                         current=identity(self.root,row['motion_id'],row['robot'],row['execution'],self._asset_detail(row))

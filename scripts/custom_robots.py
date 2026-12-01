@@ -20,7 +20,9 @@ import xml.etree.ElementTree as ET
 
 MAX_UPLOAD = 32 * 1024 * 1024
 MAX_EXPANDED = 128 * 1024 * 1024
+UNPACK_CHUNK = 65536
 ALLOWED = {'.xml', '.urdf', '.stl', '.obj', '.msh', '.png', '.jpg', '.jpeg', '.dae', '.mtl', '.txt', '.md', '.json'}
+TEXTURE_FILE_ATTRS = ('file', 'filename', 'fileright', 'fileleft', 'fileup', 'filedown', 'filefront', 'fileback')
 
 def safe_name(name):
     if not isinstance(name, str) or not name or '\\' in name or ':' in name or '\x00' in name:
@@ -44,19 +46,37 @@ def unpack(raw, name, folder):
                 if len(entries) > 2000 or sum(i.file_size for i in entries) > MAX_EXPANDED:
                     raise ValueError('模型包最多 2000 个文件，解压后不能超过 128 MB')
                 seen = set()
+                total_written = 0
                 for info in entries:
                     p = safe_name(info.filename.rstrip('/'))
                     if '__MACOSX' in p.parts or p.name.startswith('._'): continue
                     if stat.S_ISLNK(info.external_attr >> 16): raise ValueError('模型包不能包含符号链接')
                     if info.is_dir(): continue
                     if info.flag_bits & 1: raise ValueError('不支持加密 ZIP')
+                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        raise ValueError('不支持的 ZIP 压缩方式')
                     key = str(p).casefold()
                     if key in seen: raise ValueError('模型包包含重复文件路径')
                     seen.add(key)
                     if p.suffix.lower() not in ALLOWED: raise ValueError('模型包包含不支持的文件类型：' + p.suffix)
                     target = folder / str(p)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(archive.read(info))
+                    try:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.open(info, 'r') as src, target.open('wb') as dst:
+                            entry_written = 0
+                            while True:
+                                chunk = src.read(min(UNPACK_CHUNK, max(1, MAX_EXPANDED - total_written + 1)))
+                                if not chunk:
+                                    break
+                                entry_written += len(chunk)
+                                total_written += len(chunk)
+                                if total_written > MAX_EXPANDED:
+                                    raise ValueError('模型包最多 2000 个文件，解压后不能超过 128 MB')
+                                if entry_written > info.file_size:
+                                    raise ValueError('ZIP 文件损坏或无法读取')
+                                dst.write(chunk)
+                    except (FileExistsError, IsADirectoryError, NotADirectoryError) as e:
+                        raise ValueError('模型包包含冲突的文件与目录路径') from e
         except (zipfile.BadZipFile, RuntimeError) as e:
             raise ValueError('ZIP 文件损坏或无法读取') from e
     models = []
@@ -77,9 +97,43 @@ def parse_xml(path):
     try: return ET.fromstring(raw)
     except ET.ParseError as e: raise ValueError('模型 XML 格式不正确') from e
 
+def _retarget_python():
+    try:
+        from retarget_cache import retarget_python
+        return str(retarget_python())
+    except ImportError:
+        venv = Path(__file__).resolve().parents[1] / '.retarget-venv/bin/python'
+        return str(venv) if venv.is_file() else sys.executable
+
 def prepare_xml(folder, entry):
     """Resolve assets inside the package before any native parser sees a file."""
     folder = folder.resolve(); visiting = set(); done = set()
+    def _no_symlinks_under_folder(path):
+        cur = folder
+        for part in path.relative_to(folder).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError('模型包不能包含符号链接')
+    def _walk_confined(base, rel, *, require_file=False):
+        if ':' in rel or '\\' in rel or Path(rel).is_absolute():
+            raise ValueError('不支持包外资源：' + rel[:160])
+        cur = base
+        for part in Path(rel).parts:
+            if part in ('', '.'):
+                continue
+            if part == '..':
+                cur = cur.parent
+            else:
+                cur = cur / part
+            if not cur.is_relative_to(folder):
+                raise ValueError('缺少资源文件或引用超出模型包：' + rel[:160])
+            if cur.is_symlink():
+                raise ValueError('模型包不能包含符号链接')
+        p = cur.resolve()
+        if not p.is_relative_to(folder) or (require_file and not p.is_file()):
+            raise ValueError('缺少资源文件或引用超出模型包：' + rel[:160])
+        _no_symlinks_under_folder(p)
+        return p
     def resolve(base, name):
         if name.startswith('package://'):
             parts = safe_name(name[10:]).parts
@@ -88,34 +142,40 @@ def prepare_xml(folder, entry):
             if not matches:
                 matches = [p for p in folder.rglob(parts[-1]) if p.as_posix().endswith('/' + '/'.join(parts[1:]))]
             if len(matches) != 1: raise ValueError('package 资源缺失或不唯一：' + name[:160])
-            p = matches[0]
-        else:
-            # Relative ../ references are common in URDF packages, but must stay inside.
-            if ':' in name or '\\' in name or Path(name).is_absolute(): raise ValueError('不支持包外资源：' + name[:160])
-            p = base / name
-        p = p.resolve()
-        if not p.is_relative_to(folder) or not p.is_file(): raise ValueError('缺少资源文件或引用超出模型包：' + name[:160])
-        return p
+            raw_match = matches[0]
+            _no_symlinks_under_folder(raw_match)
+            p = raw_match.resolve()
+            if not p.is_relative_to(folder) or not p.is_file():
+                raise ValueError('缺少资源文件或引用超出模型包：' + name[:160])
+            _no_symlinks_under_folder(p)
+            return p
+        return _walk_confined(base, name, require_file=True)
     def visit(path):
+        _no_symlinks_under_folder(path)
         if path in visiting: raise ValueError('模型 include 存在循环引用')
         if path in done: return
         visiting.add(path); root = parse_xml(path)
         if len(list(root.iter())) > 30000: raise ValueError('模型结构过于复杂')
-        compiler = root.find('compiler')
+        compiler = root.find('mujoco/compiler') if root.tag == 'robot' else root.find('compiler')
         meshdir = compiler.get('meshdir', compiler.get('assetdir', '')) if compiler is not None else ''
         texturedir = compiler.get('texturedir', compiler.get('assetdir', '')) if compiler is not None else ''
+        mesh_base = _walk_confined(path.parent, meshdir) if meshdir else path.parent
+        texture_base = _walk_confined(path.parent, texturedir) if texturedir else path.parent
         for el in root.iter():
             if el.tag in ('plugin', 'extension') or 'plugin' in el.attrib:
                 raise ValueError('自定义模型不支持加载插件')
             if el.tag == 'compiler':
                 for key in ('meshdir', 'texturedir', 'assetdir'): el.attrib.pop(key, None)
                 el.set('strippath', 'false')
-            for key in ('file', 'filename'):
-                if key not in el.attrib: continue
-                if el.tag not in ('include', 'mesh', 'texture', 'hfield', 'skin'): raise ValueError('不支持该模型资源引用')
+            for key in list(el.attrib):
+                if key not in TEXTURE_FILE_ATTRS and not key.startswith('file'): continue
+                if el.tag == 'texture':
+                    if key not in TEXTURE_FILE_ATTRS: raise ValueError('不支持该模型资源引用')
+                else:
+                    if key not in ('file', 'filename') or el.tag not in ('include', 'mesh', 'hfield', 'skin'):
+                        raise ValueError('不支持该模型资源引用')
                 name = el.get(key)
-                directory = texturedir if el.tag == 'texture' else meshdir if el.tag == 'mesh' else ''
-                base = path.parent / directory if root.tag != 'robot' else path.parent
+                base = texture_base if el.tag == 'texture' else mesh_base if el.tag == 'mesh' else path.parent
                 resource = resolve(base, name)
                 el.set(key, str(resource))
                 if el.tag == 'include': visit(resource)
@@ -200,7 +260,7 @@ class CustomRobots:
                 (tmp / 'original.bin').write_bytes(raw)
                 preview = tmp / 'preview.json'
                 try:
-                    result = subprocess.run([sys.executable, str(Path(__file__).with_name('custom_robot_compile.py')), str(package), entry, str(preview)], capture_output=True, timeout=45)
+                    result = subprocess.run([_retarget_python(), str(Path(__file__).with_name('custom_robot_compile.py')), str(package), entry, str(preview)], capture_output=True, timeout=45)
                 except subprocess.TimeoutExpired as e: raise ValueError('模型解析超时，请简化模型或网格后重试') from e
                 if result.returncode:
                     message = (tmp / 'error.txt').read_text() if (tmp / 'error.txt').exists() else '模型解析失败或超过资源限制'

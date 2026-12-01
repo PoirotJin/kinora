@@ -88,18 +88,28 @@ def publish(folder,manifest,state,message='',blocked_reason=None):
         register_batch(folder.parents[3],folder,manifest,any(counts.get(k,0) for k in ('pending','submitted','queued','running','stopping')))
     return report
 
-def validate_result(root,item,row,manifest):
+def classify_result(root,item,row,manifest):
     from retarget_cache import effective,ADAPTERS
+    from retarget_quality import retarget_export_verified
     p=root/'review/retarget'/row['id']
-    if not (p/'result.npz').is_file():return False
+    if not (p/'result.npz').is_file():return 'version_mismatch','Completed output is missing result.npz'
     m=json.loads((p/'preview.json').read_text())['metadata']
     versions=manifest['versions']
-    return (m.get('motion_id')==item['motion_id'] and m.get('robot')==ROBOT
-            and m.get('quality',{}).get('export_allowed') is True
-            and effective(m.get('execution',{}))['parameters']==manifest['parameters']
-            and m.get('engine',{}).get('sha256')==versions['code'][versions['engine']]
-            and all(m.get('adapter_sources',{}).get(n)==versions['code'][n] for n in ADAPTERS)
-            and m.get('robot_collision_identity',{}).get('sha256')==versions['model']['sha256'])
+    provenance_ok=(m.get('motion_id')==item['motion_id'] and m.get('robot')==ROBOT
+                   and effective(m.get('execution',{}))['parameters']==manifest['parameters']
+                   and m.get('engine',{}).get('sha256')==versions['code'][versions['engine']]
+                   and all(m.get('adapter_sources',{}).get(n)==versions['code'][n] for n in ADAPTERS)
+                   and m.get('robot_collision_identity',{}).get('sha256')==versions['model']['sha256'])
+    if not provenance_ok:
+        return 'version_mismatch','Completed output does not match the pinned batch version'
+    quality=m.get('quality')
+    if not isinstance(quality,dict) or quality.get('export_allowed') is not True or not retarget_export_verified(quality):
+        reason=(quality.get('reason') if isinstance(quality,dict) else None) or row['message'] or 'Retarget failed quality gate'
+        return 'failed',str(reason)[:500]
+    return 'done',row['message']
+
+def validate_result(root,item,row,manifest):
+    return classify_result(root,item,row,manifest)[0]=='done'
 
 class Store:
     def __init__(self,root):self.root=root
@@ -123,12 +133,12 @@ def step(root,folder,manifest):
                 for item in db.execute("SELECT * FROM items WHERE status IN ('submitted','queued','running','stopping')").fetchall():
                     job=jobs.execute('SELECT * FROM jobs WHERE id=?',(item['job_id'],)).fetchone()
                     if not job:continue
-                    status=job['status']
+                    status=job['status'];message=job['message']
                     if status=='done':
-                        try:valid=validate_result(root,item,job,manifest)
-                        except (OSError,ValueError,KeyError):valid=False
-                        if not valid:status='version_mismatch'
-                    db.execute('UPDATE items SET status=?,message=?,updated=? WHERE motion_id=?',(status,job['message'],time.time(),item['motion_id']))
+                        try:status,message=classify_result(root,item,job,manifest)
+                        except (OSError,ValueError,KeyError,TypeError):
+                            status='version_mismatch';message='Completed output does not match the pinned batch version'
+                    db.execute('UPDATE items SET status=?,message=?,updated=? WHERE motion_id=?',(status,message,time.time(),item['motion_id']))
             return publish(folder,manifest,'paused','已暂停新提交；已进入队列和运行中的作业继续完成','operator')
         return _step(root,folder,manifest)
 
@@ -145,9 +155,9 @@ def _step(root,folder,manifest):
             if row is None:continue  # A crash between journal and submit is retried below.
             status=row['status'];message=row['message']
             if status=='done':
-                try:valid=validate_result(root,item,row,manifest)
-                except (OSError,ValueError,KeyError):valid=False
-                if not valid:status='version_mismatch';message='Completed output does not match the pinned batch version'
+                try:status,message=classify_result(root,item,row,manifest)
+                except (OSError,ValueError,KeyError,TypeError):
+                    status='version_mismatch';message='Completed output does not match the pinned batch version'
             c.execute('UPDATE items SET status=?,message=?,updated=? WHERE motion_id=?',(status,message,time.time(),item['motion_id']))
         c.commit()
         if c.execute("SELECT 1 FROM items WHERE status='version_mismatch' LIMIT 1").fetchone():

@@ -51,13 +51,14 @@ def enqueue(args):
                 raise ValueError("Invalid seed or cfg_scale")
             specs.append(spec)
     db = connect(args.root)
-    before = db.total_changes
-    with db:
-        for spec in specs:
-            db.execute("INSERT OR IGNORE INTO tasks(id, spec) VALUES (?, ?)",
-                       (task_id(spec), json.dumps(spec, ensure_ascii=False)))
-    added = db.total_changes - before
-    db.close()
+    added = 0
+    try:
+        with db:
+            for spec in specs:
+                added += db.execute("INSERT OR IGNORE INTO tasks(id, spec) VALUES (?, ?)",
+                                    (task_id(spec), json.dumps(spec, ensure_ascii=False))).rowcount
+    finally:
+        db.close()
     notify(args.root)
     print(json.dumps({"enqueued": added, "duplicates": len(specs) - added}))
 

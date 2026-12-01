@@ -55,4 +55,60 @@ class Tests(unittest.TestCase):
         with sqlite3.connect(self.root/'prompts.sqlite3') as c:c.execute("INSERT INTO motion_links VALUES(99,'t99','text99','walking',1)")
         self.assertEqual(json.loads((self.folder/'manifest.json').read_text())['total'],4)
 
+    def _pinned_versions(self):
+        from retarget_cache import ADAPTERS
+        code = {name: f'sha-{name}' for name in ADAPTERS}
+        code['retarget_engine.py'] = 'sha-retarget_engine.py'
+        return {'engine': 'retarget_engine.py', 'code': code, 'model': {'sha256': 'model-sha'}}
+
+    def _write_done_output(self, mid, *, versions, quality, engine_sha=None):
+        from retarget_batch import ROBOT
+        jid = job_id('test-batch', mid)
+        folder = self.q.folder / jid
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'result.npz').write_bytes(b'npz')
+        metadata = {
+            'motion_id': mid,
+            'robot': ROBOT,
+            'execution': {'parameters': self.manifest['parameters']},
+            'engine': {'name': versions['engine'], 'sha256': engine_sha or versions['code'][versions['engine']]},
+            'adapter_sources': dict(versions['code']),
+            'robot_collision_identity': {'sha256': versions['model']['sha256']},
+            'quality': quality,
+        }
+        (folder / 'preview.json').write_text(json.dumps({'metadata': metadata}))
+        self.q.update(jid, status='done', message=quality.get('reason', 'done'))
+
+    def test_soft_failed_done_job_records_failed_and_feeds_next_instead_of_version_mismatch(self):
+        versions = self._pinned_versions()
+        self.manifest['versions'] = versions
+        with patch('retarget_batch.fingerprint', return_value=versions):
+            step(self.root, self.folder, self.manifest)
+            self._write_done_output(
+                'm00000001',
+                versions=versions,
+                quality={'version': 'robot-quality-v3', 'export_allowed': False, 'reason': '自碰撞净空未通过'},
+            )
+            result = step(self.root, self.folder, self.manifest)
+        self.assertEqual(result['state'], 'running')
+        self.assertEqual(result['counts'].get('failed'), 1)
+        self.assertEqual(result['counts'].get('queued'), 2)
+        self.assertNotIn('version_mismatch', result['counts'])
+
+    def test_actual_version_mismatch_still_pauses_batch(self):
+        versions = self._pinned_versions()
+        self.manifest['versions'] = versions
+        with patch('retarget_batch.fingerprint', return_value=versions):
+            step(self.root, self.folder, self.manifest)
+            self._write_done_output(
+                'm00000001',
+                versions=versions,
+                engine_sha='wrong-engine-sha',
+                quality={'version': 'robot-quality-v3', 'export_allowed': True},
+            )
+            result = step(self.root, self.folder, self.manifest)
+        self.assertEqual(result['state'], 'paused')
+        self.assertEqual(result['blocked_reason'], 'version')
+        self.assertEqual(result['counts'].get('version_mismatch'), 1)
+
 if __name__=='__main__':unittest.main()

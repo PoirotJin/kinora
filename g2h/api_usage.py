@@ -43,9 +43,9 @@ def ledger(path):
 
 
 def reserve_api(model,kind,amount,path=None):
-    username=current_user.get();path=Path(path or current_path.get())
+    username=current_user.get();path=Path(path or current_path.get()).resolve()
     if not username:return None  # Automatic production is administrator-owned.
-    accounts=path.with_name('accounts.sqlite3')
+    accounts=path.with_name('accounts.sqlite3').resolve()
     with closing(sqlite3.connect(accounts.as_uri()+'?mode=ro',uri=True,timeout=2)) as auth:
         user=auth.execute('SELECT role,disabled FROM users WHERE username=?',(username,)).fetchone()
     if not user or user[1]:raise PermissionError('账户已停用或不存在，停止 API 请求')

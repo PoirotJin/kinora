@@ -79,7 +79,9 @@ def _horizontal_unit(v):
 def analyze(record, ground=False):
     m = record['motion']
     p = np.asarray(m['native_keypoints3d'], float); tr = np.asarray(m['native_transl'], float); fps = float(m['fps'])
-    if p.ndim != 3 or p.shape[1] < 22 or len(p) < 2 or tr.shape != (len(p), 3) or not np.isfinite(fps) or fps <= 0:
+    if (p.ndim != 3 or p.shape[1] < 22 or p.shape[2] != 3 or len(p) < 2
+            or tr.shape != (len(p), 3) or not np.isfinite(fps) or fps <= 0
+            or not np.isfinite(p).all() or not np.isfinite(tr).all()):
         raise ValueError('Invalid motion for gait checks')
     text = record.get('text', '')
     world = p[:, :22] - p[:, :1] + tr[:, None]
@@ -87,6 +89,8 @@ def analyze(record, ground=False):
     axes = 'skeleton_hips'
     if np.median(hip_width) < .02:
         rot = np.asarray(m.get('native_root_rotations_mat', np.tile(np.eye(3), (len(p), 1, 1))), float)
+        if rot.shape != (len(p), 3, 3) or not np.isfinite(rot).all():
+            raise ValueError('Invalid motion for gait checks')
         left, _ = _horizontal_unit(rot[:, :, 0]); axes = 'root_rotation_assumed_+Z_forward'
     forward = np.stack([-left[:, 2], np.zeros(len(p)), left[:, 0]], axis=1)  # left x up
 

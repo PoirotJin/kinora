@@ -4,11 +4,12 @@ After=motionfarm.service
 
 [Service]
 Type=simple
-User=jfc
-Group=jfc
-WorkingDirectory=/home/jfc/MotionFarm
+# Replace kinora and /opt/kinora with your dedicated service user and install directory.
+User=kinora
+Group=kinora
+WorkingDirectory=/opt/kinora
 Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
-ExecStart=/home/jfc/miniconda3/envs/g2h/bin/python -u scripts/backfill_direction.py --root /home/jfc/MotionFarm/outputs/text_motion_farm --batch-size 16 --mib-per-second 8 --follow
+ExecStart=/opt/kinora/.retarget-venv/bin/python -u scripts/backfill_direction.py --root /opt/kinora/runtime/farm --batch-size 16 --mib-per-second 8 --follow
 Restart=on-failure
 RestartSec=30
 Nice=19
@@ -23,11 +24,11 @@ ProtectSystem=strict
 ProtectHome=read-only
 # SQLite mode=ro readers still need to create WAL shared-memory sidecars.
 # Source connections remain read-only in the application.
-ReadWritePaths=/home/jfc/MotionFarm/outputs/text_motion_farm
+ReadWritePaths=/opt/kinora/runtime/farm
 # Bind all existing source files/directories read-only; only catalog WAL/SHM
 # sidecars and review outputs may be written. A mounted source cannot be unlinked.
-ReadOnlyPaths=/home/jfc/MotionFarm/outputs/text_motion_farm/prompts.sqlite3 /home/jfc/MotionFarm/outputs/text_motion_farm/topics /home/jfc/MotionFarm/outputs/text_motion_farm/prompts /home/jfc/MotionFarm/outputs/text_motion_farm/agent_runs /home/jfc/MotionFarm/outputs/text_motion_farm/experiments /home/jfc/MotionFarm/outputs/text_motion_farm/exports /home/jfc/MotionFarm/outputs/text_motion_farm/harness_assets /home/jfc/MotionFarm/outputs/text_motion_farm/vector_indexes
-ReadOnlyPaths=/home/jfc/MotionFarm/outputs/text_motion_farm/backup_config.json /home/jfc/MotionFarm/outputs/text_motion_farm/payload_backup_config.json /home/jfc/MotionFarm/outputs/text_motion_farm/storage_tiers.json /home/jfc/MotionFarm/outputs/text_motion_farm/gpu_worker.lock /home/jfc/MotionFarm/outputs/text_motion_farm/prompt_generation.lock /home/jfc/MotionFarm/outputs/text_motion_farm/variant_generation.lock
+ReadOnlyPaths=-/opt/kinora/runtime/farm/prompts.sqlite3 -/opt/kinora/runtime/farm/topics -/opt/kinora/runtime/farm/prompts -/opt/kinora/runtime/farm/agent_runs -/opt/kinora/runtime/farm/experiments -/opt/kinora/runtime/farm/exports -/opt/kinora/runtime/farm/harness_assets -/opt/kinora/runtime/farm/vector_indexes
+ReadOnlyPaths=-/opt/kinora/runtime/farm/backup_config.json -/opt/kinora/runtime/farm/payload_backup_config.json -/opt/kinora/runtime/farm/storage_tiers.json -/opt/kinora/runtime/farm/gpu_worker.lock -/opt/kinora/runtime/farm/prompt_generation.lock -/opt/kinora/runtime/farm/variant_generation.lock
 PrivateTmp=yes
 TimeoutStopSec=15
 

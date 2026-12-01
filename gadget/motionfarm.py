@@ -4,6 +4,7 @@ import argparse
 import base64
 import errno
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,8 @@ class Client:
     def __init__(self):
         self.url=os.environ.get('MOTIONFARM_URL','').rstrip('/')
         parsed=urllib.parse.urlsplit(self.url)
-        if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:raise ValueError('Set MOTIONFARM_URL to an HTTPS server URL')
+        loopback=parsed.scheme=='http' and parsed.hostname in ('127.0.0.1','localhost','::1')
+        if (parsed.scheme!='https' and not loopback) or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:raise ValueError('Set MOTIONFARM_URL to an HTTPS server URL (or loopback http://127.0.0.1 / http://localhost)')
         self.key=os.environ.get('MOTIONFARM_API_KEY','')
         if not self.key and os.environ.get('MOTIONFARM_API_KEY_FILE'):
             self.key=Path(os.environ['MOTIONFARM_API_KEY_FILE']).expanduser().read_text().strip()
@@ -59,7 +61,7 @@ class Client:
                 detail=exc.read(2048).decode(errors='replace')
                 if exc.code in (429,502,503,504) and attempt<attempts-1:time.sleep(min(5*2**attempt,60));continue
                 raise RuntimeError('HTTP '+str(exc.code)+': '+detail) from None
-            except (urllib.error.URLError,TimeoutError):
+            except (urllib.error.URLError,TimeoutError,http.client.HTTPException,ConnectionError):
                 if attempt==attempts-1:raise
                 time.sleep(min(5*2**attempt,60))
     def wait(self,kind,key,timeout):
@@ -188,7 +190,7 @@ def run_manifest(client,manifest_path,output,timeout):
             if not isinstance(item.get('text'),str) or not 2<=len(item['text'])<=2000:raise ValueError('Each text must contain 2–2000 characters')
             if type(item.get('n',1)) is not int or not 1<=item.get('n',1)<=10000:raise ValueError('n must be an integer 1–10000')
             if type(item.get('duration',8)) is not int or not 1<=item.get('duration',8)<=120:raise ValueError('duration must be an integer 1–120')
-            generation_payload('validation',item['text'],prompt_mode=item.get('prompt_mode',manifest.get('prompt_mode','exact_english')),original_description=item.get('original_description'),rewrite_agent=item.get('rewrite_agent',manifest.get('rewrite_agent')))
+            generation_payload('validation',item['text'],duration=item.get('duration',8),prompt_mode=item.get('prompt_mode',manifest.get('prompt_mode','exact_english')),original_description=item.get('original_description'),rewrite_agent=item.get('rewrite_agent',manifest.get('rewrite_agent')))
     out=Path(output);state_path=out/'workflow-state.json'
     state=json.loads(state_path.read_text()) if state_path.exists() else {'manifest_sha256':digest,'run_id':uuid.uuid4().hex,'items':{},'retarget_id_scheme':'item-execution-v2'}
     if state['manifest_sha256']!=digest:raise ValueError('Manifest changed; use a different output directory')
@@ -277,7 +279,7 @@ def main():
     elif args.command=='retarget':result=client.request('retarget',dict(id=args.id,motion_id=args.motion,robot=args.robot,**retarget_execution({k:getattr(args,k) for k in (*RETARGET_FIELDS,'force_new') if getattr(args,k) is not None})))
     elif args.command=='upload':
         path=Path(args.file)
-        if path.stat().st_size>4*1024*1024:raise ValueError('NPZ maximum size is 4 MiB')
+        if path.stat().st_size>12*1024*1024:raise ValueError('NPZ maximum size is 12 MiB')
         result=client.request('import',dict(id=args.id,text=args.text,npz_base64=base64.b64encode(path.read_bytes()).decode()))
     elif args.command=='download':result=download(client,args.id,args.out,kind=args.kind)
     else:result=run_manifest(client,args.manifest,args.out,args.wait_timeout)
@@ -285,4 +287,4 @@ def main():
 
 if __name__=='__main__':
     try:main()
-    except (ValueError,RuntimeError,TimeoutError,OSError,KeyError) as exc:print('Error: '+str(exc),file=sys.stderr);sys.exit(1)
+    except (ValueError,RuntimeError,TimeoutError,OSError,KeyError,http.client.HTTPException) as exc:print('Error: '+str(exc),file=sys.stderr);sys.exit(1)

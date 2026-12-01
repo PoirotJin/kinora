@@ -179,5 +179,26 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(allowed({'role':'user'},'/api/motions/m00000001/preview.bin',False))
         self.assertFalse(allowed({'role':'user'},'/api/motions/m00000001/preview.bin',True))
 
+    def test_settled_reservation_cannot_bypass_quota_or_reopen_ticket(self):
+        caps=dict(resource_quota.DEFAULTS,gpu_seconds=10)
+        with patch.object(resource_quota,'limits',return_value=caps):
+            resource_quota.reserve(self.root,'ticket-1','alice',{'gpu_seconds':6})
+            resource_quota.settle(self.root,'ticket-1',{'gpu_seconds':10})
+            with self.assertRaisesRegex(ValueError,'already settled'):
+                resource_quota.reserve(self.root,'ticket-1','alice',{'gpu_seconds':6})
+            with self.assertRaises(resource_quota.QuotaExceeded):
+                resource_quota.reserve(self.root,'ticket-2','alice',{'gpu_seconds':1})
+
+    def test_relative_path_reserve_api_and_active_account(self):
+        import os
+        previous=os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.assertEqual(active_account(Path('.'),'alice'),'user')
+            with api_usage.billed_to('alice',Path('review/api_usage.sqlite3')):
+                self.assertIsNotNone(api_usage.reserve_api('test','chat',50))
+        finally:
+            os.chdir(previous)
+
 
 if __name__=='__main__':unittest.main()

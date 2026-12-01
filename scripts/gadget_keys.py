@@ -5,14 +5,20 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import sys
 import time
+_PROJECT = Path(__file__).resolve().parents[1]
+if __name__ == '__main__':
+    for _entry in (str(_PROJECT / 'scripts'), str(_PROJECT)):
+        if _entry not in sys.path:
+            sys.path.insert(0, _entry)
 from review_access import private_file,Forbidden
 
 SCOPES={'generate','retarget','read'}
 
 class Keys:
     def __init__(self,root):
-        self.root=Path(root);self.path=private_file(self.root/'review/gadget/keys.sqlite3')
+        self.root=Path(root).resolve();self.path=private_file(self.root/'review/gadget/keys.sqlite3')
         with closing(self.db()) as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS keys(
               id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,
@@ -96,3 +102,63 @@ class Keys:
             db.execute('UPDATE keys SET last_used=? WHERE id=?',(now,row['id']))
         # Even an administrator's API key is restricted to owner-scoped workflows.
         return dict(username=row['owner'],role='user',must_change=False)
+
+
+def _write_key_file(path, secret):
+    import os, tempfile
+    target = Path(path).expanduser()
+    if target.is_symlink():
+        raise ValueError('密钥输出路径不能为符号链接')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.gadget-key-', dir=target.parent)
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(secret + '\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main(argv=None):
+    import argparse, sys
+    project = Path(__file__).resolve().parents[1]
+    for entry in (str(project / 'scripts'), str(project)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+    parser = argparse.ArgumentParser(description='Manage owner-bound Gadget API keys.')
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--owner', required=True)
+    commands = parser.add_subparsers(dest='command', required=True)
+    create = commands.add_parser('create')
+    create.add_argument('--name', default='Local agent')
+    create.add_argument('--days', type=int, default=30)
+    create.add_argument('--scope', action='append', choices=sorted(SCOPES), dest='scopes')
+    create.add_argument('--key-file', type=Path)
+    commands.add_parser('list')
+    revoke = commands.add_parser('revoke')
+    revoke.add_argument('--id', required=True)
+    args = parser.parse_args(argv)
+    keys = Keys(args.root)
+    if args.command == 'create':
+        scopes = args.scopes if args.scopes else ['read']
+        result = keys.create(args.owner, {'name': args.name, 'days': args.days, 'scopes': scopes})
+        if args.key_file is not None:
+            _write_key_file(args.key_file, result['key'])
+            output = {k: v for k, v in result.items() if k != 'key'}
+            output['key_file'] = str(args.key_file)
+            print(json.dumps(output, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.command == 'list':
+        print(json.dumps({'keys': keys.list(args.owner)}, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(keys.revoke(args.owner, args.id), ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -13,7 +13,7 @@ def sha256_file(path):
     return digest.hexdigest()
 
 def status(root):
-    root=Path(root);result={'tiers':[],'backup':{'configured':False},'coverage':'SQLite metadata only; large motion files and model weights are not backed up. Cold storage is not a backup.'}
+    root=Path(root).resolve();result={'tiers':[],'backup':{'configured':False},'coverage':'SQLite metadata only; large motion files and model weights are not backed up. Cold storage is not a backup.'}
     from g2h.storage_tiers import cold_root
     from g2h.cold_storage import LIMIT_BYTES,RESERVE_BYTES
     try:paths=[('hot',root),('cold',cold_root(root))]
@@ -22,7 +22,7 @@ def status(root):
         if path is None:continue
         disk=shutil.disk_usage(path);ledger=path/'review/storage/capacity.sqlite3';accounted=None;sampled=None
         if ledger.exists():
-            with closing(sqlite3.connect(ledger.as_uri()+'?mode=ro',uri=True)) as db:
+            with closing(sqlite3.connect(ledger.resolve().as_uri()+'?mode=ro',uri=True)) as db:
                 row=db.execute('SELECT total,sampled FROM capacity WHERE id=1').fetchone()
                 if row:accounted,sampled=row
         result['tiers'].append(dict(tier=tier,free_bytes=disk.free,total_bytes=disk.total,accounted_bytes=accounted,quota_bytes=LIMIT_BYTES,reserve_bytes=RESERVE_BYTES,ledger_stale=sampled is None or time.time()-sampled>300,
@@ -42,17 +42,22 @@ def status(root):
     return result
 
 def databases(root):
-    # Two bounded directory levels, never a filesystem-wide scan.
-    paths={root/p for p in FIXED if (root/p).is_file()}
-    for pattern in ('topics/*/index.sqlite3','review/*.sqlite3','review/*/*.sqlite3','review/gadget/imports/index.sqlite3'):
-        for path in root.glob(pattern):
-            if path.is_symlink():raise ValueError('Backup refuses symlink databases')
-            paths.add(path)
-            if len(paths)>100:raise ValueError('Database inventory exceeds 100 files')
+    # Bounded directory levels, never a filesystem-wide scan.
+    root=Path(root).resolve()
+    paths=set()
+    def add(path):
+        if path.is_symlink():raise ValueError('Backup refuses symlink databases')
+        if not path.is_file():return
+        if not path.resolve().is_relative_to(root):raise ValueError('Backup refuses symlink databases')
+        paths.add(path)
+        if len(paths)>100:raise ValueError('Database inventory exceeds 100 files')
+    for relative in FIXED:add(root/relative)
+    for pattern in ('topics/*/index.sqlite3','review/*.sqlite3','review/*/*.sqlite3','review/gadget/imports/index.sqlite3','harness_assets/assets.sqlite3','review/retarget/batches/*/batch.sqlite3'):
+        for path in root.glob(pattern):add(path)
     return sorted(paths)
 
 def sqlite_snapshot(source,destination,progress=None):
-    with closing(sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=3)) as db,closing(sqlite3.connect(destination)) as out:
+    with closing(sqlite3.connect(Path(source).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db,closing(sqlite3.connect(destination)) as out:
         # A pinned WAL snapshot prevents continuous logging from restarting the
         # incremental backup after every write, while writers keep running.
         if db.execute('PRAGMA journal_mode').fetchone()[0]=='wal':
@@ -62,12 +67,17 @@ def sqlite_snapshot(source,destination,progress=None):
         if db.in_transaction:db.rollback()  # release the source WAL before checking the copy
         if out.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:raise ValueError('Backup integrity failure')
 
-def _backup(root):
-    root=Path(root).resolve();config=json.loads((root/'backup_config.json').read_text());target=Path(config['target'])
+def _validate_target(root,config):
+    target=Path(config['target'])
     if not target.is_absolute() or target.is_symlink() or not target.is_dir():raise ValueError('Backup target must be an existing absolute directory')
     target=target.resolve();keep=config.get('keep',7)
     if target==root or target.is_relative_to(root) or not 1<=keep<=30:raise ValueError('Invalid backup target/retention')
     if target.stat().st_dev==root.stat().st_dev:raise ValueError('Backup target must be on a different device from hot data')
+    return target,keep
+
+def _backup(root):
+    root=Path(root).resolve();config=json.loads((root/'backup_config.json').read_text())
+    target,keep=_validate_target(root,config)
     files=databases(root);budget=sum(f.stat().st_size for f in files)*2+100_000_000
     max_bytes=config.get('max_bytes',10_000_000_000); reserve=config.get('reserve_bytes',10_000_000_000)
     if type(max_bytes) is not int or not 100_000_000<=max_bytes<=200_000_000_000 or type(reserve) is not int or reserve<10_000_000_000:raise ValueError('Invalid backup budget')
@@ -104,7 +114,8 @@ def _backup(root):
 def backup(root):
     from review_payload_backup import atomic_json
     root=Path(root).resolve()
-    target=Path(json.loads((root/'backup_config.json').read_text())['target'])
+    config=json.loads((root/'backup_config.json').read_text())
+    target,_=_validate_target(root,config)
     with (target/'backup.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         try:
@@ -127,7 +138,7 @@ def restore(folder,destination):
         dest.parent.mkdir(parents=True,exist_ok=True)
         with open_stored(source) as src, dest.open('xb') as out:shutil.copyfileobj(src,out,1024*1024)
         os.chmod(dest,0o600)
-        with closing(sqlite3.connect(dest.as_uri()+'?mode=ro',uri=True)) as db:
+        with closing(sqlite3.connect(dest.resolve().as_uri()+'?mode=ro',uri=True)) as db:
             if db.execute('PRAGMA quick_check').fetchall()!=[('ok',)]:raise ValueError('Restored database is inconsistent')
     (destination/'restore-evidence.json').write_text(json.dumps(dict(source=report['id'],verified=len(report['databases']),created=time.time())))
     return dict(verified=len(report['databases']),destination=str(destination))

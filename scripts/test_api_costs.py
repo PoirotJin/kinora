@@ -85,4 +85,51 @@ class CostsTests(unittest.TestCase):
             record('model','chat',{'id':'total','usage':{'total_tokens':100,'cached_tokens':0}})
         with closing(connect(self.path)) as db,db:self.assertEqual(summarize(db,self.prices)['unknown'],1)
 
+    def test_topic_efficiency_skips_missing_topic_index_without_aborting_healthy_topics(self):
+        root=Path(self.temp.name)/'farm'
+        review_dir=root/'review';review_dir.mkdir(parents=True)
+        api_path=review_dir/'api_usage.sqlite3'
+        prices_path=review_dir/'api_prices.json'
+        prices_path.write_text(json.dumps({'version':'v1','prices':[{'provider':'test','model':'model','kind':'chat','currency':'CNY','input_per_million':2,'cached_input_per_million':2,'output_per_million':4}]}))
+        with closing(sqlite3.connect(root/'prompts.sqlite3')) as db, db:
+            db.executescript('''
+                CREATE TABLE prompts(id TEXT PRIMARY KEY, topic TEXT, item TEXT);
+                CREATE TABLE topic_counts(topic TEXT PRIMARY KEY, total INTEGER NOT NULL);
+                CREATE TABLE motion_links(number INTEGER PRIMARY KEY, task_id TEXT UNIQUE NOT NULL, text_id TEXT NOT NULL, topic TEXT NOT NULL, seed INTEGER NOT NULL);
+            ''')
+            db.execute("INSERT INTO topic_counts VALUES('walking',1),('brand_new',1)")
+            p_walk={'id':'p_walk','topic_id':'walking','text':'A person walks.','source':{'run_id':'run1_walking'}}
+            p_new={'id':'p_new','topic_id':'brand_new','text':'A person dances.','source':{'run_id':'run2_brand_new'}}
+            db.execute('INSERT INTO prompts VALUES(?,?,?)',('p_walk','walking',json.dumps(p_walk)))
+            db.execute('INSERT INTO prompts VALUES(?,?,?)',('p_new','brand_new',json.dumps(p_new)))
+            db.execute("INSERT INTO motion_links VALUES(1,'task_w','p_walk','walking',42)")
+        (root/'topics/walking').mkdir(parents=True)
+        with closing(sqlite3.connect(root/'topics/walking/index.sqlite3')) as db, db:
+            db.execute('CREATE TABLE records(id TEXT PRIMARY KEY)')
+            db.execute("INSERT INTO records VALUES('task_w')")
+        with closing(sqlite3.connect(review_dir/'reviews.sqlite3')) as db, db:
+            db.executescript('CREATE TABLE latest(motion_id TEXT PRIMARY KEY, status TEXT); CREATE TABLE removed(motion_id TEXT PRIMARY KEY);')
+            db.execute("INSERT INTO latest VALUES('m00000001','accepted')")
+        for run_id, item in (('run1_walking', p_walk), ('run2_brand_new', p_new)):
+            mpath=root/'agent_runs'/run_id/'attempt_01/manifest.json'
+            mpath.parent.mkdir(parents=True)
+            mpath.write_text(json.dumps({'prompts':[item]}))
+            with billed_to('alice',api_path,purpose='prompt_generation',job_id='auto:'+run_id,provider='test'):
+                record('model','chat',{'id':run_id,'usage':{'prompt_tokens':1000,'completion_tokens':100,'prompt_tokens_details':{'cached_tokens':0}}})
+        with closing(connect(api_path)) as db:
+            eff=summarize(db,prices_path)['topic_efficiency']
+        self.assertTrue(eff['available'],eff)
+        by_topic={t['topic']:t for t in eff['topics']}
+        self.assertEqual(set(by_topic),{'walking','brand_new'})
+        self.assertEqual((by_topic['walking']['texts'],by_topic['walking']['motions'],by_topic['walking']['accepted']),(1,1,1))
+        self.assertIsNotNone(by_topic['walking']['per_unit']['accepted'])
+        self.assertEqual((by_topic['brand_new']['texts'],by_topic['brand_new']['motions'],by_topic['brand_new']['accepted']),(1,0,0))
+        self.assertIsNotNone(by_topic['brand_new']['per_unit']['texts'])
+        self.assertIsNone(by_topic['brand_new']['per_unit']['motions'])
+        # Global review/reviews.sqlite3 remains required (fail closed when missing).
+        (review_dir/'reviews.sqlite3').unlink()
+        with closing(connect(api_path)) as db:
+            eff2=summarize(db,prices_path)['topic_efficiency']
+        self.assertFalse(eff2['available'],eff2)
+
 if __name__=='__main__':unittest.main()

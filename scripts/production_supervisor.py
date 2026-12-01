@@ -11,7 +11,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from review_production import Production
 from review_custom import Custom
-from review_retarget import Retarget
+from review_retarget import Retarget, SLOT_LIMIT
 from pipeline_pool import Pipeline
 from review_motion_edits import MotionEdits
 
@@ -56,7 +56,12 @@ def main():
                     logging.exception('Custom dispatch unavailable')
                 try:
                     from retarget_scheduler import profile
-                    for slot in (() if (args.root/'review/retarget/scheduler.json').exists() and profile(args.root)['external_scheduler'] else range(2)):
+                    external=(args.root/'review/retarget/scheduler.json').exists() and profile(args.root)['external_scheduler']
+                    if external:
+                        # One shared, locked slot for explicitly submitted custom robot jobs.
+                        # Does not reactivate historical built-in batches when the external dispatcher is stopped.
+                        pipeline.stages['retarget'].submit('custom-robot',retarget.tick,SLOT_LIMIT-1,True,stop,True)
+                    for slot in (() if external else range(2)):
                         pipeline.stages['retarget'].submit('retarget-'+str(slot),retarget.tick,slot,True,stop)
                 except Exception:
                     logging.exception('Pipeline dispatch failed; durable jobs retained')

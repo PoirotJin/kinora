@@ -209,6 +209,21 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(len(request.args[2]),2)
                 self.assertEqual(request.kwargs['max_tokens'],384)
 
+    def test_work_key_rejects_per_topic_greater_than_one(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.args(Path(tmp))
+            args.work_key = 'step-1'
+            args.per_topic = 2
+            with self.assertRaisesRegex(ValueError, 'per-topic 1'):
+                agent.run_agent(args, TOPICS)
+            with patch.object(sys, 'argv', ['qwen_motion_agent.py', '--root', tmp, '--topic', 'walking',
+                                            '--work-key', 'step-1', '--per-topic', '2', '--rounds', '1']), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    agent.main()
+            self.assertEqual(cm.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

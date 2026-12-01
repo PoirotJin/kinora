@@ -144,7 +144,8 @@ def constrain(query, prepared):
         for sequence in events:
             normalized = tuple(ANY_LEFT if bit & LEFT and relevant & ANY_LEFT else
                                ANY_RIGHT if bit & RIGHT and relevant & ANY_RIGHT else bit for bit in sequence)
-            projected = tuple(bit for bit in normalized if bit & relevant)
-            ordered.append(projected == wanted)
-        keep &= np.asarray(ordered)
+            projected = [bit for bit in normalized if bit & relevant]
+            collapsed = tuple(bit for i, bit in enumerate(projected) if i == 0 or bit != projected[i - 1])
+            ordered.append(collapsed == wanted)
+        keep &= np.asarray(ordered, dtype=bool)
     return keep

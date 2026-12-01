@@ -7,6 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -16,6 +19,12 @@ import numpy as np
 
 PROJECT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 32*1024*1024
+OBSERVATION_TIMEOUT_S = 1200
+SEGMENT_TIMEOUT_S = 1800
+POLL_INTERVAL_S = 4
+TERMINAL_TASK_STATUSES = frozenset({'cancelled', 'failed', 'needs_attention', 'budget_exhausted', 'waiting_user'})
+TERMINAL_OP_STATUSES = frozenset({'failed', 'cancelled', 'unknown'})
+_SUBPROCESS_RUN = subprocess.run
 POOL = ThreadPoolExecutor(max_workers=2,thread_name_prefix='video-motion')
 RUNNING = set()
 LOCK = threading.Lock()
@@ -80,7 +89,7 @@ def submit(service,user,value):
                 raise ValueError('此请求编号已用于其他视频')
         else:
             role=active_account(service.root,owner)
-            ticket='video-upload:'+folder.name
+            ticket=f'video-upload:{folder.parent.name}:{folder.name}:{secrets.token_hex(8)}'
             allowance=len(raw)+65536
             resource_quota.reserve(service.root,ticket,owner,{'storage_bytes':allowance},role)
             charged=0
@@ -122,6 +131,42 @@ def _clean_error(text, fallback='视频姿态提取失败'):
     return cleaned or fallback
 
 
+def _usable_candidate(task):
+    return next(
+        (c for c in task.get('candidates') or ()
+         if isinstance(c, dict) and c.get('status') != 'quarantined' and c.get('motion_id')),
+        None,
+    )
+
+
+def _run_observations(cmd, log, timeout):
+    if subprocess.run is not _SUBPROCESS_RUN:
+        return subprocess.run(cmd, stdout=log, stderr=log, timeout=timeout)
+    proc = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, returncode)
+
+
+def _cleanup_folder(folder):
+    for artifact in ('input.video', 'observed.npz', 'reference.tmp'):
+        (folder / artifact).unlink(missing_ok=True)
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+    for child in entries:
+        if child.is_dir() and not child.is_symlink() and child.name.startswith(('obs-tmp-', 'tmp')):
+            shutil.rmtree(child, ignore_errors=True)
+
+
 def run(service,user,folder):
     try:
         with (folder/'worker.lock').open('a') as fp:
@@ -141,8 +186,13 @@ def run(service,user,folder):
                     update(status='tracking')
                     python,model=runtime()
                     with (folder/'observations.log').open('w') as log:
-                        result=subprocess.run([str(python),str(PROJECT/'scripts/video_observations.py'),
-                                               str(folder),str(model)],stdout=log,stderr=log,timeout=1200)
+                        try:
+                            result=_run_observations(
+                                [str(python),str(PROJECT/'scripts/video_observations.py'),str(folder),str(model)],
+                                log, OBSERVATION_TIMEOUT_S,
+                            )
+                        except subprocess.TimeoutExpired as exc:
+                            raise ValueError('视频姿态提取超时') from exc
                     if result.returncode:
                         lines=[line.strip() for line in (folder/'observations.log').read_text(errors='replace').splitlines() if line.strip()]
                         raise ValueError(_clean_error(lines[-1] if lines else '', '视频姿态提取失败')[:300])
@@ -153,20 +203,33 @@ def run(service,user,folder):
                            frames=manifest['frames'],shots=manifest['shots'])
                     key=hashlib.sha256(f'{folder.name}:{index}'.encode()).hexdigest()
                     task=service.scene(user,dict(part['request'],request_id=key))
-                    while not task['candidates']:
-                        if any(op['status'] in ('failed','cancelled') for op in task['operations']):
+                    deadline=time.monotonic()+SEGMENT_TIMEOUT_S
+                    while True:
+                        candidate=_usable_candidate(task)
+                        if candidate is not None:
+                            break
+                        ops=task.get('operations') or ()
+                        if any(op.get('status') in TERMINAL_OP_STATUSES for op in ops):
                             raise ValueError(f'Kimodo 第 {index+1} 段重建失败')
-                        time.sleep(4)
+                        if task.get('status') in TERMINAL_TASK_STATUSES:
+                            raise ValueError(f'Kimodo 第 {index+1} 段重建失败')
+                        if task.get('candidates') and (
+                            not ops or all(op.get('status') == 'succeeded' for op in ops)
+                            or task.get('status') in ('completed', 'succeeded', 'done')
+                        ):
+                            raise ValueError(f'Kimodo 第 {index+1} 段重建候选未通过校验')
+                        if time.monotonic() >= deadline:
+                            raise ValueError(f'Kimodo 第 {index+1} 段重建超时')
+                        time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
                         task=service.scene_status(user,task['id'])
-                    motions.append(task['candidates'][0]['motion_id'])
+                    motions.append(candidate['motion_id'])
                 asset,quality=assemble(service,user,folder,manifest,motions)
                 update(status='done',motion_id=asset['motion_id'],quality=quality)
             except Exception as exc:
                 update(status='failed',error=_clean_error(exc, '视频动作提取失败')[:500])
             finally:
                 if job.get('status') in ('done','failed'):
-                    for artifact in ('input.video','observed.npz'):
-                        (folder/artifact).unlink(missing_ok=True)
+                    _cleanup_folder(folder)
     finally:
         with LOCK:
             RUNNING.discard(folder)
@@ -214,7 +277,7 @@ def assemble(service,user,folder,manifest,motions):
     owner=service.owner(user)
     role=active_account(service.root,owner)
     estimate=sum(int(np.asarray(array).nbytes) for array in joined.values())+32768
-    ticket='video-asset:'+folder.name
+    ticket=f'video-asset:{folder.parent.name}:{folder.name}:{secrets.token_hex(8)}'
     resource_quota.reserve(service.root,ticket,owner,{'storage_bytes':estimate},role)
     charged=0
     try:

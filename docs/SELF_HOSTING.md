@@ -27,7 +27,9 @@ mkdir -p runtime/farm/review runtime/farm/tmp
 ```bash
 python3 -m venv .retarget-venv
 .retarget-venv/bin/python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-.retarget-venv/bin/python -m pip install -r third_party/holosoma/requirements.txt
+.retarget-venv/bin/python -m pip install 'numpy>=1.24.0,<2.0' 'scipy>=1.14.0' zstandard \
+  mujoco==3.4.0 cvxpy==1.7.3 clarabel==0.11.1 osqp==1.0.4 \
+  trimesh==4.11.1 yourdfpy==0.0.60 PyYAML==6.0 tqdm==4.67.2 tyro==0.9.31
 .retarget-venv/bin/python scripts/retarget_mesh.py --model --robot unitree_g1_23dof
 ```
 
@@ -140,10 +142,10 @@ distilbert/  # 完整的本地 tokenizer / config / model 文件
 
 ## Optional Accelerated Retargeting Runtime
 
-For faster `unitree_g1_23dof` retargeting on Ubuntu x86_64 or macOS arm64, install the optional prebuilt wheel from the `kinora-v1.0.3` release into `.retarget-venv`:
+For faster `unitree_g1_23dof` retargeting on macOS arm64 (Python 3.13), install the optional prebuilt wheel from the `kinora-v1.0.4` release into `.retarget-venv` (Ubuntu x86_64 automatically uses the built-in standard offline kinematic solver until the `2.0.1` Linux wheel is built):
 
 ```bash
-.retarget-venv/bin/python -m pip install --no-deps kinora_retarget_accel-2.0.0-*.whl
+.retarget-venv/bin/python -m pip install --no-deps kinora_retarget_accel-2.0.1-*.whl
 ```
 
 When installed, Kinora automatically dispatches standard `unitree_g1_23dof` jobs through `scripts/fast_retarget_engine.py` and falls back to `scripts/retarget_engine.py` whenever custom solver parameters are requested or a candidate does not satisfy all clearance/continuity gates. Set `KINORA_DISABLE_FAST_RETARGET=1` to force the standard offline solver.

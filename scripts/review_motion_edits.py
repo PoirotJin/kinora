@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import time
@@ -265,7 +266,7 @@ class MotionEdits:
             edit = {'source':str(source), 'source_sha256':request['parent_sha256'], **request['selection'],
                     **({'follow_root': True} if request.get('follow_root') else {}),
                     **({'staged_bridge': True} if request.get('staged_bridge') else {})}
-            ticket = 'local-edit:'+key; reserved = False; gpu_ran = False; started = time.monotonic(); used = 0; capacity = None
+            ticket = 'local-edit:'+key+':'+secrets.token_hex(8); reserved = False; gpu_ran = False; started = time.monotonic(); used = 0; capacity = None
             initial_bytes = sum(p.stat().st_size for p in folder.iterdir() if p.is_file())
             from g2h import resource_quota
             from g2h.capacity import CapacityUnavailable, reservation

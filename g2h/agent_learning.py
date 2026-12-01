@@ -39,16 +39,18 @@ def connect(root):
 
 def memory(root,topic,seed=0):
     """Windowed estimates, not claims of global coverage; bounded query per topic."""
-    root=Path(root);counts={axis:Counter() for axis in AXES};n=0;feedback=Counter();examples=[]
-    with closing(sqlite3.connect((root/'prompts.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
-        rows=db.execute('SELECT item FROM prompts WHERE topic=? ORDER BY rowid DESC LIMIT 512',(topic,)).fetchall()
-        for (raw,) in rows:
-            item=json.loads(raw);n+=1
-            for axis,values in traits(item['text']).items():counts[axis].update(values)
+    root=Path(root).resolve();counts={axis:Counter() for axis in AXES};n=0;feedback=Counter();examples=[]
+    prompts_path=root/'prompts.sqlite3'
+    if prompts_path.is_file():
+        with closing(sqlite3.connect(prompts_path.as_uri()+'?mode=ro',uri=True)) as db:
+            rows=db.execute('SELECT item FROM prompts WHERE topic=? ORDER BY rowid DESC LIMIT 512',(topic,)).fetchall()
+            for (raw,) in rows:
+                item=json.loads(raw);n+=1
+                for axis,values in traits(item['text']).items():counts[axis].update(values)
     reviewpath=root/'review/reviews.sqlite3'
-    if reviewpath.exists():
+    if reviewpath.exists() and prompts_path.is_file():
         with closing(sqlite3.connect(reviewpath.as_uri()+'?mode=ro',uri=True)) as reviews, \
-             closing(sqlite3.connect((root/'prompts.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+             closing(sqlite3.connect(prompts_path.as_uri()+'?mode=ro',uri=True)) as db:
             for row in reviews.execute('SELECT body FROM latest ORDER BY rowid DESC LIMIT 200'):
                 v=json.loads(row[0]);p=db.execute('SELECT topic FROM prompts WHERE id=?',(v.get('text_id'),)).fetchone()
                 if not p or p[0]!=topic:continue
@@ -240,7 +242,7 @@ def overview(root):
         last=db.execute('SELECT max(created) FROM checks').fetchone()[0]
         decisions=dict(db.execute('SELECT verdict,count(*) FROM decisions WHERE ts>? GROUP BY verdict',(time.time()-3600,)))
         priority=[dict(r) for r in db.execute('SELECT motion_id,topic,flags,nearest,distance,priority FROM checks WHERE status IN ("unreviewed","uncertain") ORDER BY priority DESC,created LIMIT 20')]
-    token_total=None;unknown=None;api=Path(root)/'review/api_usage.sqlite3'
+    token_total=None;unknown=None;api=(Path(root)/'review/api_usage.sqlite3').resolve()
     if api.exists():
         with closing(sqlite3.connect(api.as_uri()+'?mode=ro',uri=True,timeout=.5)) as adb:
             token_total,unknown=adb.execute('SELECT coalesce(sum(total),0),coalesce(sum(1-known),0) FROM events WHERE ts>?',(time.time()-3600,)).fetchone()

@@ -12,6 +12,8 @@ import time
 from .contracts import (BudgetExceeded, Conflict, HarnessError, LeaseLost, RunBusy, TERMINAL_TASKS,
                         budget, digest, encode, identifier, new_id, requirements, selection, text)
 
+PAUSED_TASKS = frozenset({'waiting_user', 'awaiting_review', 'budget_exhausted'})
+
 
 class Store:
     LEDGER_PATH = Path('review/harness.sqlite3')
@@ -144,10 +146,23 @@ class Store:
                 raise Conflict('Paired scene already linked to a different task')
 
     def scene_partner(self, owner, task_id):
+        identifier(owner, 'owner')
+        if not isinstance(task_id, str) or not task_id:
+            return None
         with self._db() as db:
-            row = db.execute('SELECT kind,second_task FROM paired_scenes JOIN tasks ON id=first_task '
-                             'WHERE first_task=? AND owner=?', (task_id, owner)).fetchone()
-            return dict(row) if row else None
+            row = db.execute(
+                'SELECT p.kind, p.first_task, p.second_task '
+                'FROM paired_scenes p '
+                'JOIN tasks ft ON ft.id=p.first_task '
+                'JOIN tasks st ON st.id=p.second_task '
+                'WHERE (p.first_task=? OR p.second_task=?) AND ft.owner=? AND st.owner=?',
+                (task_id, task_id, owner, owner),
+            ).fetchone()
+            if not row:
+                return None
+            partner = row['second_task'] if row['first_task'] == task_id else row['first_task']
+            return {'kind': row['kind'], 'first_task': row['first_task'],
+                    'second_task': row['second_task'], 'partner_task': partner}
 
     def link_scene_group(self, owner, group_task, actor_tasks, meta=None):
         """Persist an ordered multi-actor group with owner validation and idempotent checks."""
@@ -207,11 +222,18 @@ class Store:
         return tasks
 
     def scene_group(self, owner, task_id, *, include_submission=False):
-        """Return {'tasks': [...], 'meta': {...}} for an owner-verified group task, else None."""
+        """Return {'tasks': [...], 'meta': {...}} for an owner-verified group task or member, else None."""
         identifier(owner, 'owner')
         if not isinstance(task_id, str) or not task_id:
             return None
         with self._db() as db:
+            membership = db.execute(
+                'SELECT g.group_task FROM scene_groups g '
+                'JOIN tasks t ON t.id = g.actor_task '
+                'WHERE g.actor_task=? AND t.owner=? LIMIT 1',
+                (task_id, owner),
+            ).fetchone()
+            group_task = membership['group_task'] if membership else task_id
             rows = db.execute(
                 'SELECT g.actor_task, g.meta '
                 'FROM scene_groups g '
@@ -219,13 +241,13 @@ class Store:
                 'JOIN tasks at ON at.id = g.actor_task '
                 'WHERE g.group_task=? AND gt.owner=? AND at.owner=? '
                 'ORDER BY g.actor_index',
-                (task_id, owner, owner),
+                (group_task, owner, owner),
             ).fetchall()
             if not rows:
                 return None
             total = db.execute(
                 'SELECT COUNT(*) FROM scene_groups WHERE group_task=?',
-                (task_id,),
+                (group_task,),
             ).fetchone()[0]
             if len(rows) != total:
                 return None
@@ -318,10 +340,12 @@ class Store:
                 })
             return results
 
-    def list_tasks(self, owner, limit=50, *, grouped=False):
+    def list_tasks(self, owner, limit=50, *, grouped=False, after=None, include_cursor=False):
         identifier(owner, 'owner')
         if type(limit) is not int or not 1 <= limit <= 100:
             raise HarnessError('Invalid limit')
+        if after is not None:
+            identifier(after, 'cursor')
         group_filter = '''
           AND t.id NOT IN (
               SELECT g.actor_task FROM tasks root JOIN scene_groups g ON g.group_task=root.id
@@ -332,6 +356,18 @@ class Store:
           )
         ''' if grouped else ''
         with self._db() as db:
+            params = {'owner': owner, 'limit': limit + (1 if include_cursor else 0)}
+            cursor_filter = ''
+            if after is not None:
+                cursor_row = db.execute(
+                    'SELECT updated, id FROM tasks WHERE owner=? AND id=?',
+                    (owner, after),
+                ).fetchone()
+                if cursor_row is None:
+                    return ([], None) if include_cursor else []
+                cursor_filter = ' AND (t.updated < :after_updated OR (t.updated = :after_updated AND t.id < :after_id))'
+                params['after_updated'] = cursor_row['updated']
+                params['after_id'] = cursor_row['id']
             rows = db.execute(
                 '''SELECT t.*,
                           (EXISTS(SELECT 1 FROM scene_groups WHERE group_task=t.id)
@@ -341,11 +377,12 @@ class Store:
                                    AND json_type(arguments, '$.scene')='object') AS scene,
                           (SELECT status FROM operations WHERE task_id=t.id
                            ORDER BY created DESC, id DESC LIMIT 1) AS last_operation_status
-                   FROM tasks t WHERE t.owner=:owner''' + group_filter +
+                   FROM tasks t WHERE t.owner=:owner''' + group_filter + cursor_filter +
                 ' ORDER BY t.updated DESC, t.id DESC LIMIT :limit',
-                {'owner': owner, 'limit': limit}).fetchall()
+                params).fetchall()
+            has_more = include_cursor and len(rows) > limit
             tasks = []
-            for row in rows:
+            for row in rows[:limit]:
                 task = self._decode(row, ['budget', 'requirements', 'selection'])
                 if task.pop('scene_group'):
                     task['scene_group'] = True
@@ -354,6 +391,8 @@ class Store:
                 if task['last_operation_status'] is None:
                     del task['last_operation_status']
                 tasks.append(task)
+            if include_cursor:
+                return tasks, (tasks[-1]['id'] if has_more and tasks else None)
             return tasks
 
     def add_feedback(self, owner, task_id, message, requirements=None):
@@ -457,39 +496,55 @@ class Store:
             self._event(db, task_id, 'candidate_accepted_by_user', {'candidate_id': candidate_id})
         return self.get_task(owner, task_id)
 
+    def _ensure_run(self, db, owner, task_id):
+        task = self._task(db, owner, task_id)
+        if task['status'] in TERMINAL_TASKS:
+            raise Conflict('Task is terminal')
+        row = db.execute("SELECT * FROM runs WHERE task_id=? AND status NOT IN ('accepted','cancelled','failed','finished') ORDER BY created DESC LIMIT 1", (task_id,)).fetchone()
+        if row:
+            return dict(row)
+        run_id = new_id('run'); now = time.time()
+        db.execute('INSERT INTO runs(id,task_id,status,created,updated) VALUES(?,?,?,?,?)',
+                   (run_id, task_id, 'ready', now, now))
+        self._event(db, task_id, 'run_created', {'run_id': run_id})
+        return dict(db.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone())
+
     def create_run(self, owner, task_id):
         with self._db(True) as db:
-            task = self._task(db, owner, task_id)
-            if task['status'] in TERMINAL_TASKS:
-                raise Conflict('Task is terminal')
-            row = db.execute("SELECT * FROM runs WHERE task_id=? AND status NOT IN ('accepted','cancelled','failed','finished') ORDER BY created DESC LIMIT 1", (task_id,)).fetchone()
-            if row:
-                return dict(row)
-            run_id = new_id('run'); now = time.time()
-            db.execute('INSERT INTO runs(id,task_id,status,created,updated) VALUES(?,?,?,?,?)',
-                       (run_id, task_id, 'ready', now, now))
-            self._event(db, task_id, 'run_created', {'run_id': run_id})
-            return dict(db.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone())
+            return self._ensure_run(db, owner, task_id)
 
-    def claim(self, owner, task_id, worker, ttl=120, decision_owner='manual'):
-        run = self.create_run(owner, task_id)
+    def claim(self, owner, task_id, worker, ttl=120, decision_owner='manual', *,
+              require_runnable=False, reconcile_only=False, takeover=False):
         identifier(decision_owner, 'decision owner')
         if not 1 <= ttl <= 600:
             raise HarnessError('Invalid lease duration')
         with self._db(True) as db:
             task = self._task(db, owner, task_id)
             if task['status'] in TERMINAL_TASKS:
+                if require_runnable:
+                    return None
                 raise Conflict('Task is terminal')
-            row = db.execute('SELECT * FROM runs WHERE id=?', (run['id'],)).fetchone()
+            if require_runnable and task['status'] in PAUSED_TASKS:
+                return None
+            row = self._ensure_run(db, owner, task_id)
             now = time.time()
             if row['lease_owner'] and row['lease_until'] > now:
                 raise RunBusy('Run is already advancing')
-            if row['decision_owner'] is not None and row['decision_owner'] != decision_owner:
-                raise Conflict('Run belongs to another decision driver; explicit takeover required')
+            current_owner = row['decision_owner']
+            if reconcile_only:
+                next_owner = current_owner
+            elif current_owner is not None and current_owner != decision_owner:
+                if not takeover:
+                    raise Conflict('Run belongs to another decision driver; explicit takeover required')
+                next_owner = decision_owner
+                self._event(db, task_id, 'decision_driver_takeover',
+                            {'from': current_owner, 'to': decision_owner, 'run_id': row['id']})
+            else:
+                next_owner = decision_owner
             token = row['lease_token'] + 1
             db.execute('UPDATE runs SET lease_owner=?,lease_token=?,lease_until=?,updated=?,decision_owner=? WHERE id=?',
-                       (worker, token, now + ttl, now, decision_owner, run['id']))
-            return dict(run_id=run['id'], task_id=task_id, owner=owner, worker=worker, token=token)
+                       (worker, token, now + ttl, now, next_owner, row['id']))
+            return dict(run_id=row['id'], task_id=task_id, owner=owner, worker=worker, token=token)
 
     def _fence(self, db, lease):
         task = self._task(db, lease['owner'], lease['task_id'])
