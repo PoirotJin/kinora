@@ -16,6 +16,7 @@ def build(source,output):
     for p in sorted(source.rglob('*')):
         rel=p.relative_to(source);name=rel.as_posix()
         if not p.is_file() or any(part in EXCLUDE or part.startswith('._') for part in rel.parts):continue
+        if rel.parts and rel.parts[0] == 'desktop':raise ValueError('Desktop client files must not be included in server archive: '+name)
         if p.is_symlink():raise ValueError('Unexpected source symlink: '+name)
         if name in external or name=='SOURCE_MANIFEST.json' or name.startswith('web/review/robot/'):continue
         if p.suffix not in ALLOWED and p.name not in NAMES and name not in {'web/review/gadget-kit.zip','scripts/fixtures/g1-dynamics-positive.npz','scripts/fixtures/m000096vn-semantic.npz','data/human_rig/j_template.bin','data/human_rig/kintree.bin'}:raise ValueError('Unexpected file: '+name)

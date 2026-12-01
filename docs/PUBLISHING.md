@@ -1,12 +1,24 @@
 # 发布 Kinora
 
-## macOS Beta
+## 源码与仓库边界
 
-macOS 单平台测试版使用 `Publish macOS beta`，从 `main` 运行。版本必须为 `x.y.z-beta` 或 `x.y.z-beta.N`。将已经构建的通用 DMG 和其完整 `renderer-assets.json` 放入 `candidate.zip`，只上传到 `kinora-staging-<version>` 草稿，再提供草稿 ID 和 ZIP 的 SHA-256。
+- **所有完整源码（含桌面客户端源码与私有业务配置）统一在私有仓库 `PoirotJin/MotionFarm` 中管理。**
+- 公开仓库 `PoirotJin/kinora` 仅保留**脱敏后的服务端源码**（含 `web/` 与 `gadget/`）、发布校验工具（`tools/`）与文档，不包含 `desktop/` 目录。
+- 桌面客户端仅在私有仓库 `PoirotJin/MotionFarm` 中通过 `.github/workflows/build-kinora-public-desktop.yml` 编译生成 macOS Universal (`.dmg`) 与 Ubuntu x86_64 (`.deb`) 预编译安装包。
 
-流程沿用受保护 IP/凭据检查，解包核查两个架构的程序及内嵌前端，使用现有受保护环境签署发布记录，并逐项核对 GitHub 附件名称、大小和 SHA-256 后公开不可变预发布。预发布不包含稳定更新清单，不改变当前正式版，不携带团队服务器地址。客户端代码继续保存在既有源码仓库；公开入口仓库的源码分发范围保持不变。
+## 正式版发布流程（`publish-release.yml`）
 
-## 正式版
+1. 在私有仓库 `PoirotJin/MotionFarm` 的发布分支（如 `release/kinora-v1.0.3`）更新版本并运行 **Build public Kinora desktop packages (macOS & Ubuntu)**，下载产出的 `kinora_<version>_universal.dmg` 与 `kinora_<version>_amd64.deb`。
+2. 在公开仓库 `PoirotJin/kinora` 创建一个私有草稿 Release（标签 `kinora-staging-<version>`），上传预编译的 `kinora_<version>_universal.dmg`、`kinora_<version>_amd64.deb` 以及可选的 `kinora_retarget_accel-*.whl`，记下草稿 Release ID。
+3. 将脱敏后的服务端源码更新推送到 `PoirotJin/kinora` 的 `main` 分支（确保不含 `desktop/`），再运行 Actions 工作流 **Publish Kinora release (sanitized server + prebuilt macOS & Ubuntu desktop)**（`publish-release.yml`），填入 `staging_draft_id`。
+4. 工作流会自动确认仓库与源码包中不含 `desktop/`，通过 `tools/package_server.py` 打包脱敏 `kinora-server-<version>.zip`，使用 `tools/release_gate.py` 扫描全部服务端源码与桌面安装包（检查受保护 IP、明文凭据及二进制内嵌资源），通过受保护环境 `kinora-release-signing` 签署 `KINORA-RELEASE-GATE.json` / `.sig`，复核附件 SHA-256 后公开不可变 Release。
+5. 发布成功后删除临时私有草稿 `kinora-staging-<version>`，并同步更新 `README.md` 与 `gh-pages` 下载链接。
+
+## macOS / Ubuntu / Server 单项 Beta
+
+macOS、Ubuntu 与 Server 单平台测试版分别使用 `Publish macOS beta`、`Publish Ubuntu beta` 与 `Publish server beta`，从 `main` 运行，同样通过私有 staging 草稿和门禁签名发布，不暴露客户端源码。
+
+## 历史三平台更新发布流程（`publish-desktop.yml`）
 
 1. 在 MotionFarm 的 `codex/kinora-cubic-090` 分支更新桌面版本。Desktop installers 会构建三平台安装包，沿用现有 Tauri 更新密钥签名，并对 Windows 和 Linux 执行安装及升级验证。成功后下载 `kinora-public-candidate-<version>` 的原始 Actions ZIP，保留工作流摘要中的 SHA-256。
 2. 在公开 Kinora 仓库的 Actions 中，从 `main` 运行 **Publish desktop release**。指定新版本、原始候选 ZIP 的 SHA-256，以及它的 HTTPS 下载地址。也可配置仅对私有 MotionFarm 有 Actions 读取权限的 `KINORA_BUILD_READ_TOKEN`，用摘要中的 Actions artifact ID 直接读取。填写新的服务端或 Gadget 源码 ZIP 地址，或从指定的公开版本沿用。

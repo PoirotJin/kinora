@@ -2,18 +2,18 @@
 
 从 [下载表](../README.md#downloads) 选择对应安装包，先与同一 Release 的 `SHA256SUMS.txt` 核对。
 
-## 1.0.0-beta.3 预发布安装包
+## Kinora 1.0.3 安装包
 
-- **macOS 测试版**：下载 `kinora_1.0.0-beta.3_universal.dmg`，打开 DMG 后将 Kinora 拖入 Applications。支持 macOS 11+ 的 Apple silicon 与 Intel Mac；当前为 ad-hoc 签名，尚未公证，首次可右键应用选择“打开”。
-- **Ubuntu 测试版**：在下载目录执行 `sudo apt install ./kinora_1.0.0-beta.3_amd64.deb`（Ubuntu 22.04+ x86_64）。
+- **macOS**：下载 `kinora_1.0.3_universal.dmg`，打开 DMG 后将 Kinora 拖入 Applications。支持 macOS 11+ 的 Apple silicon 与 Intel Mac；当前为 ad-hoc 签名，尚未公证，首次可右键应用选择“打开”。
+- **Ubuntu**：在下载目录执行 `sudo apt install ./kinora_1.0.3_amd64.deb`（Ubuntu 22.04+ x86_64）。
 
-校验命令（1.0.0-beta.3）：
+校验命令（1.0.3）：
 
 ```bash
 # macOS
-shasum -a 256 kinora_1.0.0-beta.3_universal.dmg
+shasum -a 256 kinora_1.0.3_universal.dmg
 # Linux
-sha256sum kinora_1.0.0-beta.3_amd64.deb
+sha256sum kinora_1.0.3_amd64.deb
 ```
 
 预发布版独立于稳定版更新通道（`latest.json`）；如需升级测试版，请直接从对应 Release 下载新安装包覆盖安装。

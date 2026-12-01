@@ -103,6 +103,19 @@ class ReleaseGateTests(unittest.TestCase):
             with self.assertRaisesRegex(GateError, 'invalid DMG'):
                 inspect(path)
 
+    def test_server_packager_rejects_desktop_client_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'source'
+            (source / 'desktop' / 'src').mkdir(parents=True)
+            (source / 'VERSION').write_text('1.0.3')
+            (source / 'assets.lock.json').write_text('{"files":[]}')
+            (source / 'desktop' / 'src' / 'app.js').write_text('console.log(1)\n')
+            output = root / 'kinora-server-1.0.3.zip'
+            with self.assertRaisesRegex(ValueError, 'Desktop client files'):
+                build(source, output)
+            self.assertFalse(output.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

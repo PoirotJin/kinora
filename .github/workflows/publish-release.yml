@@ -1,0 +1,178 @@
+name: Publish Kinora release (sanitized server + prebuilt macOS & Ubuntu desktop)
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.3); defaults to VERSION file if empty'
+        required: false
+        default: ''
+      staging_draft_id:
+        description: 'Private kinora-staging-<version> draft Release ID containing prebuilt macOS DMG, Ubuntu DEB, and optional wheels'
+        required: true
+      release_notes:
+        description: 'Optional custom release notes body (inspected by release_gate.py)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Package and inspect all artifacts without publishing the release'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: kinora-release-publish
+  cancel-in-progress: false
+jobs:
+  package-server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify no desktop client source is present
+        run: |
+          if [ -e desktop ]; then
+            echo "ERROR: desktop/ source directory must not exist in public kinora repository" >&2
+            exit 1
+          fi
+      - name: Install disclosure inspection tools
+        run: bash tools/install_release_tools.sh
+      - name: Run release protection unit tests
+        run: python3 -m unittest discover -s tools -p 'test_release_*.py'
+      - name: Package sanitized server source ZIP
+        env:
+          KINORA_BLOCKED_IPS: ${{ secrets.KINORA_BLOCKED_IPS }}
+        run: |
+          set -euo pipefail
+          VER=$(tr -d ' \r\n' < VERSION)
+          if [ -n "${{ inputs.version }}" ] && [ "${{ inputs.version }}" != "$VER" ]; then
+            echo "VERSION file ($VER) does not match requested version (${{ inputs.version }})" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/server-stage dist
+          cp -R g2h scripts web gadget deploy deployment data third_party docs \
+            requirements.txt assets.lock.json VERSION ROBOTS.md \
+            QUOTAS.md THIRD_PARTY_NOTICES.md LICENSE NOTICE README.md .gitignore /tmp/server-stage/
+          python3 tools/package_server.py /tmp/server-stage "dist/kinora-server-${VER}.zip"
+          if unzip -l "dist/kinora-server-${VER}.zip" | grep -q "/desktop/"; then
+            echo "ERROR: desktop/ entry leaked into server archive" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kinora-release-server
+          path: dist/kinora-server-*.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    if: ${{ github.repository == 'PoirotJin/kinora' && github.ref == 'refs/heads/main' }}
+    needs: [package-server]
+    runs-on: ubuntu-24.04
+    environment: kinora-release-signing
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET: ${{ github.sha }}
+      STAGING_DRAFT: ${{ inputs.staging_draft_id }}
+      CUSTOM_NOTES: ${{ inputs.release_notes }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      KINORA_BLOCKED_IPS: ${{ secrets.KINORA_BLOCKED_IPS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install disclosure inspection tools
+        run: bash tools/install_release_tools.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: kinora-release-server
+          path: raw/server
+      - name: Fetch prebuilt macOS/Ubuntu desktop packages and optional wheels from staging draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d ' \r\n' < VERSION)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          [[ "$STAGING_DRAFT" =~ ^[0-9]+$ ]]
+          mkdir -p dist
+          cp "$(find raw/server -name "kinora-server-${VERSION}.zip" | head -n 1)" "dist/kinora-server-${VERSION}.zip"
+          gh api "repos/$GH_REPO/releases/$STAGING_DRAFT" > draft.json
+          jq -e --arg tag "kinora-staging-$VERSION" '.draft == true and .tag_name == $tag' draft.json >/dev/null
+          assets=$(gh api "repos/$GH_REPO/releases/$STAGING_DRAFT/assets?per_page=100" --paginate --slurp | jq 'add')
+          for row in $(jq -r '.[] | select(.state == "uploaded") | "\(.id)|\(.name)"' <<< "$assets"); do
+            aid=${row%%|*}
+            aname=${row#*|}
+            case "$aname" in
+              kinora_*_universal.dmg|kinora_*_amd64.deb|kinora_retarget_accel-*.whl)
+                gh api "repos/$GH_REPO/releases/assets/$aid" -H 'Accept: application/octet-stream' > "dist/$aname"
+                ;;
+              *)
+                echo "Skipping unexpected staging asset: $aname" >&2
+                exit 1
+                ;;
+            esac
+          done
+          test "$(find dist -maxdepth 1 -name 'kinora_*_universal.dmg' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -name 'kinora_*_amd64.deb' | wc -l)" -eq 1
+      - name: Gate and checksum all release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Kinora %s\n' "$VERSION" > release-title.txt
+          if [ -n "$CUSTOM_NOTES" ]; then
+            printf '%s\n' "$CUSTOM_NOTES" > release-notes.txt
+          else
+            cat > release-notes.txt <<EOF
+          ## Kinora ${VERSION} (macOS & Ubuntu)
+
+          - **Prebuilt Desktop Client**: macOS Universal (Apple silicon & Intel, \`.dmg\`) and Ubuntu 22.04+ x86_64 (\`.deb\`). Client binaries are built from private source; this repository hosts prebuilt desktop packages only.
+          - **Sanitized Self-Hosted Server (\`kinora-server-${VERSION}.zip\`)**: Open-source server and web review interface with built-in **Unitree G1 (23 DoF)** retargeting, custom URDF/MJCF robot import, Kimodo generation, editing, splicing, scene playback, per-user retarget concurrency aligned to server slot capacity, and Gadget \`0.9.1\`.
+          - **Optional Accelerated G1 Retargeting Wheels (\`kinora_retarget_accel-2.0.0-*.whl\`)**: Prebuilt native runtimes for Ubuntu x86_64 (Python 3.10) and macOS arm64 (Python 3.13) with automatic fallback to the standard offline kinematic solver.
+
+          Installers are unsigned (macOS is ad-hoc signed, not Apple notarized; right-click -> Open on first launch). Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+          fi
+          python3 tools/release_gate.py dist/* release-title.txt release-notes.txt
+          (cd dist && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Create draft release
+        if: ${{ env.DRY_RUN != 'true' }}
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="kinora-v$VERSION"
+          gh release create "$tag" dist/* --draft --target "$TARGET" \
+            --title "$(cat release-title.txt)" --notes-file release-notes.txt
+          id=""
+          for attempt in 1 2 3 4 5; do
+            if id=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp \
+              | jq -er --arg tag "$tag" --arg target "$TARGET" \
+                '[.[][] | select(.draft == true and .tag_name == $tag and .target_commitish == $target)] | select(length == 1) | .[0].id'); then
+              break
+            fi
+            sleep 3
+          done
+          [[ "$id" =~ ^[0-9]+$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Sign release gate record
+        if: ${{ env.DRY_RUN != 'true' }}
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+          KINORA_RELEASE_RECORD_KEY: ${{ secrets.KINORA_RELEASE_RECORD_KEY }}
+        run: python3 tools/release_record.py dist "$GH_REPO" "$VERSION" "$RELEASE_ID" "$TARGET"
+      - name: Verify attachments and publish immutable release
+        if: ${{ env.DRY_RUN != 'true' }}
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "kinora-v$VERSION" dist/KINORA-RELEASE-GATE.json dist/KINORA-RELEASE-GATE.json.sig
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100" > remote-assets.json
+          python3 tools/verify_release_draft.py dist remote-assets.json
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" -X PATCH -F draft=false -F prerelease=false -f make_latest=true \
+            | jq -e '.draft == false and .prerelease == false and .immutable == true'

@@ -1,9 +1,13 @@
 Kinora
 Copyright 2026 PoirotJin
 
-This product includes software developed as part of Kinora (the desktop
-client, the server and Gadget), licensed under the Apache License,
-Version 2.0. See LICENSE.
+This repository distributes Kinora's sanitized self-hosted server, web review
+interface, and Gadget CLI/MCP tools under the Apache License, Version 2.0.
+See LICENSE.
+
+The Kinora desktop client source code is proprietary and is not included in
+this repository; prebuilt macOS and Ubuntu desktop installers are provided in
+GitHub Releases as binary downloads only.
 
 Third-party components keep their own licenses. They are not relicensed
 under the Apache License, and their terms take precedence for those
