@@ -8,14 +8,11 @@ Motion generation · Motion library · Robot retargeting · Motion refinement ·
 
 [Download](#downloads) · [Deploy a server](docs/SERVER.md) · [Use Gadget](docs/GADGET.md) · [All releases](https://github.com/PoirotJin/kinora/releases)
 
-<sub>🌐 <b>English</b> | <b>简体中文</b> — click a language below to expand or collapse · 点击下方语言标签展开或收起</sub>
+**English** · [简体中文](#简体中文)
 
 </div>
 
 ---
-
-<details open>
-<summary><b>English</b></summary>
 
 Kinora brings motion generation, search, preview, retargeting, and refinement into one workspace. This repository distributes Kinora's **sanitized open-source self-hosted server** (including the web review interface and Gadget CLI/MCP tools) alongside **prebuilt macOS and Ubuntu desktop client installers**. The desktop client source code is maintained privately and is not part of this repository.
 
@@ -64,10 +61,15 @@ Kinora's sanitized self-hosted server, web review interface, and Gadget code in 
 
 Validate motions with the intended robot, controller, and operating environment before hardware use. Automated geometry and dynamics checks do not certify hardware safety.
 
-</details>
+---
 
-<details>
-<summary><b>简体中文</b>（点击展开）</summary>
+# 简体中文
+
+**将动作创意转化为可审阅、可编辑、可导出的机器人动作。**
+
+动作生成 · 动作库 · 机器人重定向 · 动作精修 · 智能体工具
+
+[下载](#下载) · [部署服务端](docs/SERVER.md) · [使用 Gadget](docs/GADGET.md) · [全部版本](https://github.com/PoirotJin/kinora/releases) · [English](#kinora)
 
 Kinora 将动作生成、检索、预览、重定向与精修整合在同一个工作台中。本仓库发布 Kinora 的**脱敏开源自托管服务端**（包含 Web 审核界面与 Gadget CLI/MCP 工具），并提供**预编译的 macOS 与 Ubuntu 桌面客户端安装包**。桌面客户端源代码为私有维护，不包含在本仓库中。
 
@@ -115,5 +117,3 @@ python3 motionfarm-gadget/motionfarm.py info
 本仓库中 Kinora 的脱敏自托管服务端、Web 审核界面与 Gadget 代码采用 [Apache License 2.0](LICENSE) 授权。桌面客户端为闭源软件，仅以预编译的 macOS 与 Ubuntu 安装包形式分发。第三方组件保留各自的许可证，包括 holosoma 的 Apache-2.0、three.js 的 MIT 以及 EB Garamond 的 SIL OFL 1.1，署名信息见 [NOTICE](NOTICE)。单独下载的模型、机器人资产与外部服务受其各自条款约束。
 
 在用于实体硬件之前，请务必结合目标机器人、控制器与运行环境对动作进行验证。自动化的几何与动力学检查不构成硬件安全认证。
-
-</details>
