@@ -11,10 +11,14 @@
 <meta name="theme-color" content="#f3f1ec" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f0f0e" media="(prefers-color-scheme: dark)">
 <link rel="icon" type="image/png" href="assets/kinora-icon.png">
-<link rel="alternate" hreflang="zh-CN" href="https://poirotjin.github.io/kinora/">
-<link rel="alternate" hreflang="en" href="https://poirotjin.github.io/kinora/en/">
+<link rel="alternate" hreflang="en" href="https://poirotjin.github.io/kinora/">
+<link rel="alternate" hreflang="zh-CN" href="https://poirotjin.github.io/kinora/zh/">
 <link rel="alternate" hreflang="x-default" href="https://poirotjin.github.io/kinora/">
 <link rel="stylesheet" href="assets/site.css">
+<script>
+// Reopen the Chinese page for visitors who explicitly chose it; English stays the default.
+try { if (localStorage.getItem('kinora-lang') === 'zh-CN') location.replace('zh/'); } catch (_) {}
+</script>
 </head>
 <body>
 <header class="top">
@@ -22,7 +26,7 @@
     <a class="brand" href="#top" aria-label="Kinora home"><img class="mark" src="assets/kinora-mark.png" alt="" width="26" height="26">kinora</a>
     <nav class="nav" aria-label="Page"><a href="#workflow">Workflow</a><a href="#features">Features</a><a href="#start">Get started</a><a href="#download">Download</a><a href="https://github.com/PoirotJin/kinora">GitHub</a></nav>
     <button class="theme" id="theme" type="button" aria-label="Switch light / dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></svg></button>
-    <span aria-current="true">EN</span></span>
+    <span class="lang" aria-label="Language"><span aria-current="true">EN</span><span class="sep">/</span><a href="zh/" hreflang="zh-CN" lang="zh-CN">中文</a></span>
     <a class="btn sm primary" href="#download">Download</a>
   </div>
 </header>
