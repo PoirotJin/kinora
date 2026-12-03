@@ -7,7 +7,7 @@ import os
 import zipfile
 
 PROJECT=Path(__file__).resolve().parents[1]
-VERSION='0.9.1'
+VERSION='0.9.2'
 FILES=('AGENTS.md','PROMPT_GUIDE.md','README.md','codex-config.example.toml','cursor-mcp.example.json','example.json','motionfarm.py','motionfarm_mcp.py','prompt_harness.py','test_client.py','test_prompt_harness.py','test_workflow_journal.py','test_workflow_round2.py','test_account_recovery.py','workflow_journal.py')
 
 def build(output=None):

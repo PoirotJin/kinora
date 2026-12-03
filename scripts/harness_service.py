@@ -91,13 +91,14 @@ class HarnessService:
         )
         return {'items': items, 'next_after': next_after}
 
-    def _source(self, user, motion_id):
-        """Import only a source already authorized by the existing library."""
+    def _load_source_arrays(self, user, motion_id):
+        """Read an authorized source into memory without persisting an unquota'd copy."""
         owner = self.owner(user)
         if not isinstance(motion_id, str) or not re.fullmatch('[A-Za-z0-9_-]{1,100}', motion_id):
             raise ValueError('无效动作编号')
         if motion_id.startswith('ma_'):
-            return self.assets.get(owner, motion_id)
+            with saved_motion_read():
+                return self.assets.load(owner, motion_id)
         if self.legacy is None:
             raise ValueError('动作不存在或当前不可访问')
         if hasattr(self.legacy, 'catalog'):
@@ -118,6 +119,16 @@ class HarnessService:
             from gadget_imports import validate_npz
             raw = source_npz(self.legacy, motion_id, user)
             arrays = validate_npz(raw)
+        return arrays, {'motion_id': motion_id}
+
+    def _source(self, user, motion_id):
+        """Import only a source already authorized by the existing library."""
+        owner = self.owner(user)
+        if not isinstance(motion_id, str) or not re.fullmatch('[A-Za-z0-9_-]{1,100}', motion_id):
+            raise ValueError('无效动作编号')
+        if motion_id.startswith('ma_'):
+            return self.assets.get(owner, motion_id)
+        arrays, _ = self._load_source_arrays(user, motion_id)
         return self.assets.register(owner, arrays, description='来自动作库 ' + motion_id,
                                     request_id='library:' + motion_id)
 
@@ -167,6 +178,10 @@ class HarnessService:
             raise ValueError('未知任务参数')
         source = value.get('source_motion_id')
         if source:
+            scopes = user.get('gadget_scopes')
+            if scopes is not None and not str(source).startswith('ma_') and 'read' not in scopes:
+                from review_access import Forbidden
+                raise Forbidden('此 Gadget 密钥没有动作读取权限')
             source = self._source(user, source)['motion_id']
         selection = value.get('selection')
         if selection:
@@ -322,7 +337,13 @@ class HarnessService:
 
     def _registry(self, user):
         registry = ToolRegistry()
+        scopes = user.get('gadget_scopes')
+        def _require_scope(scope):
+            if scopes is not None and scope not in scopes:
+                from review_access import Forbidden
+                raise Forbidden('此 Gadget 密钥没有该操作权限')
         def inspect(context, args, operation_id):
+            _require_scope('read')
             mid = args.get('motion_id') or self._base(context['task'])
             source = self._source(user, mid)
             report = self.motion.inspect(context['owner'], source['motion_id'])
@@ -333,6 +354,7 @@ class HarnessService:
             inspect, side_effect=False))
 
         def search(context, args, operation_id):
+            _require_scope('read')
             if self.legacy is None:
                 return {'state': 'failed', 'result': {'code': 'library_unavailable', 'message': '动作库尚未连接。'}}
             from gadget_library import search as library_search
@@ -687,7 +709,7 @@ class HarnessService:
         if not isinstance(interactions_meta, list):
             raise ValueError('角色交互列表格式无效')
         self._check_personal_scene_objects(user, objects_meta)
-        plans = build_multi_plans(value)
+        plans = build_multi_plans({**value, 'objects': objects_meta, 'interactions': interactions_meta})
         if len(plans) != len(actors):
             raise ValueError('多角色规划数量不匹配')
         actions = []
@@ -844,44 +866,72 @@ class HarnessService:
             raise ValueError('物体绑定参数必须为对象')
 
         self._check_personal_scene_objects(user, objects)
-        source = self._source(user, source_motion_id)
+        arrays_source, source_meta = self._load_source_arrays(user, source_motion_id)
+        source_id = source_meta['motion_id']
+        from g2h.harness.store import Conflict, budget as normalize_budget
+        task_budget = {'max_attempts': 1, 'max_candidates': 1, 'max_cost_usd': 0}
+        expected_hash = digest(dict(
+            goal=f'物体响应 {source_id}',
+            requirements=[],
+            source_motion_id=source_id,
+            selection=None,
+            budget=normalize_budget(task_budget),
+        ))
+        with self.store._db() as db:
+            old_task = db.execute('SELECT request_hash FROM tasks WHERE owner=? AND request_id=?', (owner, request_id)).fetchone()
+        if old_task and old_task['request_hash'] != expected_hash:
+            raise Conflict('Request id already used with different arguments')
         asset_request = 'objresp:' + request_id
         geometry_digest = digest(objects)
         asset = self.assets.find_request(owner, asset_request)
         provenance = (asset.get('provenance') or {}) if asset else {}
         recorded_geometry = provenance.get('object_response_geometry_sha256')
         if asset:
-            if (provenance.get('source_motion_id') != source['motion_id']
+            if (provenance.get('source_motion_id') != source_id
                     or provenance.get('object_response') != attachment
                     or (recorded_geometry is not None and recorded_geometry != geometry_digest)):
                 raise ValueError('该请求编号已用于其他物体响应参数')
             if recorded_geometry is not None:
                 self.assets.artifact_path(owner, asset['motion_id'])
         if asset is None or recorded_geometry is None:
-            arrays, _ = self.assets.load(owner, source['motion_id'])
-            rest, parents = motion_rig(arrays)
-            updated, scene, report = attach_object_to_motion(arrays, objects, attachment, rest, parents)
+            rest, parents = motion_rig(arrays_source)
+            updated, scene, report = attach_object_to_motion(arrays_source, objects, attachment, rest, parents)
             if asset:
                 # Older assets stored the calculated scene, not the authored geometry.
                 saved, _ = self.assets.load(owner, asset['motion_id'])
                 if 'scene_spec_json' not in saved or decode(saved['scene_spec_json'], len(saved['native_transl'])) != scene:
                     raise ValueError('该请求编号已用于其他物体响应参数')
             else:
-                asset = self.assets.register(
-                    owner, updated,
-                    description=f'物体响应 {source["motion_id"]}',
-                    request_id=asset_request,
-                    provenance={
-                        'source_motion_id': source['motion_id'],
-                        'human_interaction': report,
-                        'object_response': attachment,
-                        'object_response_geometry_sha256': geometry_digest,
-                    },
-                )
+                import numpy as np
+                import secrets
+                from g2h import resource_quota
+                from g2h.capacity import reservation
+                role = user.get('role') or 'user'
+                estimate = sum(int(np.asarray(array).nbytes) for array in updated.values()) + 32768
+                ticket = f'objresp:{hashlib.sha256(owner.encode()).hexdigest()[:16]}:{secrets.token_hex(8)}'
+                resource_quota.reserve(self.root, ticket, owner, {'storage_bytes': estimate}, role)
+                charged = 0
+                try:
+                    with reservation(self.root, estimate, ticket) as cap:
+                        asset = self.assets.register(
+                            owner, updated,
+                            description=f'物体响应 {source_id}',
+                            request_id=asset_request,
+                            provenance={
+                                'source_motion_id': source_id,
+                                'human_interaction': report,
+                                'object_response': attachment,
+                                'object_response_geometry_sha256': geometry_digest,
+                            },
+                        )
+                        charged = asset['artifact_bytes']
+                        cap.commit(charged)
+                finally:
+                    resource_quota.settle(self.root, ticket, {'storage_bytes': charged})
         task = self.store.create_task(
-            owner, request_id, f'物体响应 {source["motion_id"]}',
-            source_motion_id=source['motion_id'],
-            budget={'max_attempts': 1, 'max_candidates': 1, 'max_cost_usd': 0},
+            owner, request_id, f'物体响应 {source_id}',
+            source_motion_id=source_id,
+            budget=task_budget,
         )
         if not task['candidates']:
             self.store.register_candidate(owner, task['id'], asset['motion_id'], metadata=asset)
@@ -928,7 +978,7 @@ class HarnessService:
         n=value.get('transition_frames')
         cubic_splice.duration(n)
         for clip in value['clips']:
-            source=self._source(user,clip['motion_id']);arrays,_=self.assets.load(self.owner(user),source['motion_id']);t=clip['transform']
+            arrays, _ = self._load_source_arrays(user, clip['motion_id']); t = clip['transform']
             parts.append(cubic_splice.transform(arrays,clip['start_frame'],clip['end_frame'],t['turn_right_deg'],t['offset_x_m'],t['offset_z_m']))
         parts[1], rest, parents = cubic_splice.align_rest_origins(*parts)
         gap=motion_splice.gap(*parts);warnings=[]
@@ -1017,16 +1067,15 @@ class HarnessService:
         from review_access import Forbidden
         owner = self.owner(user)
         try:
-            source = self._source(user, motion_id)
+            arrays, meta = self._load_source_arrays(user, motion_id)
         except KeyError as exc:
             if not motion_id.startswith('ma_'):
                 raise
             raise Forbidden('动作不存在或当前不可访问') from exc
-        try:
-            with saved_motion_read() if motion_id.startswith('ma_') else nullcontext():
-                arrays, meta = self.assets.load(owner, source['motion_id'])
         except ValueError as exc:
-            raise OSError('无法读取已保存的动作文件') from exc
+            if motion_id.startswith('ma_'):
+                raise OSError('无法读取已保存的动作文件') from exc
+            raise
         if 'scene_spec_json' in arrays or 'rest_joints' in arrays:
             from g2h.human_rig import definition, motion_rig
             from g2h.human_interaction import decode, preview

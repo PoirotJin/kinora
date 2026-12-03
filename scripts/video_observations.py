@@ -25,6 +25,8 @@ def prepare(source, model, destination):
     frames = len(confidence)
     if frames < 30:
         raise ValueError('视频须包含至少 1 秒的人体动作')
+    if not (confidence >= .45).any():
+        raise ValueError('视频中未检测到足够可靠的人体姿态')
     # Discontinuous cuts cannot share boundary overlap; pad short spans to >= 30
     # frames within the clip so human_interaction.validate always receives >= 1s.
     spans = []
@@ -33,6 +35,7 @@ def prepare(source, model, destination):
             spans[-1] = (spans[-1][0], cut['end_frame'])
         else:
             spans.append((cut['start_frame'], cut['end_frame']))
+    MAX_SEGMENTS = 32
     ranges = []
     for span_start, span_end in spans:
         start = span_start
@@ -49,10 +52,14 @@ def prepare(source, model, destination):
                 if win_end - win_start < 30:
                     win_start = max(0, win_end - 30)
             overlap = (start + dup) - win_start
+            req, root_offset_m = scene_conditions(reference, confidence, shots, win_start, win_end, return_offset=True)
             ranges.append(dict(
                 start=start, end=end, overlap=overlap, keep_frames=keep,
-                request=scene_conditions(reference, confidence, shots, win_start, win_end),
+                root_offset_m=root_offset_m,
+                request=req,
             ))
+            if len(ranges) > MAX_SEGMENTS:
+                raise ValueError('视频分段过多，暂不支持提取')
             if end == span_end:
                 break
             start = end - 1

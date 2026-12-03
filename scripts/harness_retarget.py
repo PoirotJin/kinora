@@ -29,6 +29,9 @@ def _import_id(owner, source_sha256):
 
 def _authorized_task(context, user, service, args):
     owner = service.owner(user)
+    scopes = user.get('gadget_scopes')
+    if scopes is not None and 'retarget' not in scopes:
+        raise PermissionError('此 Gadget 密钥没有重定向权限')
     if context.get('owner') != owner:
         raise PermissionError('Retarget owner does not match the authenticated account')
     robot = args.get('robot')

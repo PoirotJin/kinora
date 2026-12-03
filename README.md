@@ -18,16 +18,16 @@ Kinora brings motion generation, search, preview, retargeting, and refinement in
 
 ## Downloads
 
-**Kinora `1.0.4` (macOS & Ubuntu):** After installation, connect to your Kinora server and sign in. The server handles generation and retargeting.
+**Kinora `1.0.5` (macOS & Ubuntu):** After installation, connect to your Kinora server and sign in. The server handles generation and retargeting.
 
 | Download | Version | Compatibility |
 | --- | --- | --- |
-| [macOS installer (DMG)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora_1.0.4_universal.dmg) | 1.0.4 | Universal, Apple silicon and Intel (macOS 11+) |
-| [Ubuntu installer (DEB)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora_1.0.4_amd64.deb) | 1.0.4 | Ubuntu 22.04+ x86_64 |
-| [Server source (ZIP, includes Gadget)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora-server-1.0.4.zip) | 1.0.4 | Sanitized server and compute queue, with Gadget 0.9.1 |
-| [Accelerated G1 Retargeting Wheel (macOS)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora_retarget_accel-2.0.1-cp313-cp313-macosx_11_0_arm64.whl) | 2.0.1 | Optional prebuilt runtime, macOS arm64 Python 3.13 (Ubuntu x86_64 automatically uses the built-in standard offline kinematic solver; hardened `2.0.1` Linux wheel pending Ubuntu build) |
+| [macOS installer (DMG)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora_1.0.5_universal.dmg) | 1.0.5 | Universal, Apple silicon and Intel (macOS 11+) |
+| [Ubuntu installer (DEB)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora_1.0.5_amd64.deb) | 1.0.5 | Ubuntu 22.04+ x86_64 |
+| [Server source (ZIP, includes Gadget)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora-server-1.0.5.zip) | 1.0.5 | Sanitized server and compute queue, with Gadget 0.9.2 |
+| [Accelerated G1 Retargeting Wheel (macOS)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora_retarget_accel-2.0.1-cp313-cp313-macosx_11_0_arm64.whl) | 2.0.1 | Optional prebuilt runtime, macOS arm64 Python 3.13 (Ubuntu x86_64 automatically uses the built-in standard offline kinematic solver; hardened `2.0.1` Linux wheel pending Ubuntu build) |
 
-[Release checksums (SHA-256)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/SHA256SUMS.txt) · [Installation and updates](docs/INSTALL.md) · [Versions and compatibility](docs/VERSIONS.md)
+[Release checksums (SHA-256)](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/SHA256SUMS.txt) · [Installation and updates](docs/INSTALL.md) · [Versions and compatibility](docs/VERSIONS.md)
 
 ## Get started
 
@@ -39,9 +39,9 @@ Kinora brings motion generation, search, preview, retargeting, and refinement in
 
 ### Run your own server
 
-Clone this repository (or download `kinora-server-1.0.4.zip`) and follow the [server quickstart](docs/SERVER.md) and [self-hosting guide](docs/SELF_HOSTING.md).
+Clone this repository (or download `kinora-server-1.0.5.zip`) and follow the [server quickstart](docs/SERVER.md) and [self-hosting guide](docs/SELF_HOSTING.md).
 
-The `1.0.4` sanitized server includes built-in **Unitree G1 (23 DoF)** retargeting (with optional prebuilt accelerated runtime and automatic fallback to the standard offline kinematic solver), custom URDF/MJCF robot import, Kimodo generation for 1–120 second motions, local motion repair, two-clip splicing, scene and multi-actor composition, video-to-motion isolation, NPZ/BVH export, mesh-based editing, dynamics validation, and Gadget `0.9.1`.
+The `1.0.5` sanitized server includes built-in **Unitree G1 (23 DoF)** retargeting (with optional prebuilt accelerated runtime and automatic fallback to the standard offline kinematic solver), custom URDF/MJCF robot import, Kimodo generation for 1–120 second motions, local motion repair, two-clip splicing, scene and multi-actor composition, video-to-motion isolation, NPZ/BVH export, mesh-based editing, dynamics validation, and Gadget `0.9.2` (with batch retargeting, SSE/webhook events, leading T-pose trimming, and 600 req/min rate limiting).
 
 ### Connect an agent through Gadget
 
@@ -75,16 +75,16 @@ Kinora 将动作生成、检索、预览、重定向与精修整合在同一个�
 
 ## 下载
 
-**Kinora `1.0.4`（macOS 与 Ubuntu）：** 安装后连接到你的 Kinora 服务端并登录即可使用，生成与重定向均由服务端完成。
+**Kinora `1.0.5`（macOS 与 Ubuntu）：** 安装后连接到你的 Kinora 服务端并登录即可使用，生成与重定向均由服务端完成。
 
 | 下载 | 版本 | 兼容性 |
 | --- | --- | --- |
-| [macOS 安装包（DMG）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora_1.0.4_universal.dmg) | 1.0.4 | 通用版，支持 Apple 芯片与 Intel（macOS 11+） |
-| [Ubuntu 安装包（DEB）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora_1.0.4_amd64.deb) | 1.0.4 | Ubuntu 22.04+ x86_64 |
-| [服务端源码（ZIP，含 Gadget）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora-server-1.0.4.zip) | 1.0.4 | 脱敏服务端与计算队列，附带 Gadget 0.9.1 |
-| [G1 加速重定向 Wheel（macOS）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora_retarget_accel-2.0.1-cp313-cp313-macosx_11_0_arm64.whl) | 2.0.1 | 可选预编译运行时，macOS arm64 Python 3.13（Ubuntu x86_64 会自动使用内置的标准离线运动学求解器；加固后的 `2.0.1` Linux wheel 待 Ubuntu 构建完成后发布） |
+| [macOS 安装包（DMG）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora_1.0.5_universal.dmg) | 1.0.5 | 通用版，支持 Apple 芯片与 Intel（macOS 11+） |
+| [Ubuntu 安装包（DEB）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora_1.0.5_amd64.deb) | 1.0.5 | Ubuntu 22.04+ x86_64 |
+| [服务端源码（ZIP，含 Gadget）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora-server-1.0.5.zip) | 1.0.5 | 脱敏服务端与计算队列，附带 Gadget 0.9.2 |
+| [G1 加速重定向 Wheel（macOS）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora_retarget_accel-2.0.1-cp313-cp313-macosx_11_0_arm64.whl) | 2.0.1 | 可选预编译运行时，macOS arm64 Python 3.13（Ubuntu x86_64 会自动使用内置的标准离线运动学求解器；加固后的 `2.0.1` Linux wheel 待 Ubuntu 构建完成后发布） |
 
-[发布校验值（SHA-256）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/SHA256SUMS.txt) · [安装与更新](docs/INSTALL.md) · [版本与兼容性](docs/VERSIONS.md)
+[发布校验值（SHA-256）](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/SHA256SUMS.txt) · [安装与更新](docs/INSTALL.md) · [版本与兼容性](docs/VERSIONS.md)
 
 ## 快速开始
 
@@ -96,9 +96,9 @@ Kinora 将动作生成、检索、预览、重定向与精修整合在同一个�
 
 ### 部署自己的服务端
 
-克隆本仓库（或下载 `kinora-server-1.0.4.zip`），然后按照[服务端快速上手](docs/SERVER.md)与[自托管指南](docs/SELF_HOSTING.md)进行部署。
+克隆本仓库（或下载 `kinora-server-1.0.5.zip`），然后按照[服务端快速上手](docs/SERVER.md)与[自托管指南](docs/SELF_HOSTING.md)进行部署。
 
-`1.0.4` 脱敏服务端内置 **Unitree G1（23 自由度）** 重定向（可选预编译加速运行时，并可自动回退到标准离线运动学求解器），支持自定义 URDF/MJCF 机器人导入、1–120 秒的 Kimodo 动作生成、局部动作修复、双片段拼接、场景与多角色合成、视频转动作分离、NPZ/BVH 导出、基于网格的编辑、动力学校验，以及 Gadget `0.9.1`。
+`1.0.5` 脱敏服务端内置 **Unitree G1（23 自由度）** 重定向（可选预编译加速运行时，并可自动回退到标准离线运动学求解器），支持自定义 URDF/MJCF 机器人导入、1–120 秒的 Kimodo 动作生成、局部动作修复、双片段拼接、场景与多角色合成、视频转动作分离、NPZ/BVH 导出、基于网格的编辑、动力学校验，以及 Gadget `0.9.2`（支持批量重定向、SSE/Webhook 事件推送、前导 T-pose 裁切与 600 req/min 限流）。
 
 ### 通过 Gadget 接入智能体
 

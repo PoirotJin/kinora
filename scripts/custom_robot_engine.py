@@ -14,6 +14,8 @@ def tracking_targets(model,profile,motion):
     import mujoco as mj
     from custom_robot_profiles import JOINTS
     from retarget_pose import body_quaternions,SEGMENTS
+    from retarget_preprocess import trim_leading_tpose
+    motion,_=trim_leading_tpose(motion)
     points=np.asarray(motion['native_keypoints3d'],float)
     translation=np.asarray(motion['native_transl'],float)
     if points.ndim!=3 or points.shape[1:]!=(52,3) or translation.shape!=(len(points),3) or not 2<=len(points)<=MAX_FRAMES or float(motion['fps'])!=30 or not np.isfinite(points).all() or not np.isfinite(translation).all():raise ValueError(f'需要 2–{MAX_FRAMES} 帧、30 FPS 的有限 SMPL-H 数据')

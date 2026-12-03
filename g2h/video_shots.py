@@ -35,14 +35,20 @@ def prepare_shots(source, output, *, max_seconds=120):
     changes = [float(v) for v in re.findall(r'^lavfi\.scd\.mafd=([\d.]+)$', report.stdout, re.M)]
     if len(changes) != len(scores):
         raise ValueError('缺少分镜差异数据')
+    MIN_SHOT_FRAMES = 15
+    MAX_SHOTS = 60
     cuts = [0]
     for i in range(1,len(scores)):
         # A subject can occupy a small fraction of a static background. Detect a
         # local change spike against the motion on both sides of the boundary.
+        if i - cuts[-1] < MIN_SHOT_FRAMES or len(scores) - i < MIN_SHOT_FRAMES:
+            continue
         neighbors = changes[max(1,i-8):i]+changes[i+1:i+9]
         background = median(neighbors) if neighbors else changes[i]
         if scores[i] >= 10. or (scores[i] >= .6 and changes[i] >= 6*max(.08,background)):
             cuts.append(i)
+            if len(cuts) > MAX_SHOTS:
+                raise ValueError('视频镜头切换过于频繁，暂不支持提取')
     cuts.append(len(scores))
     shots = []
     for index, (start, end) in enumerate(zip(cuts, cuts[1:])):

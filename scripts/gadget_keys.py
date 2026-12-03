@@ -2,6 +2,8 @@
 from contextlib import closing
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -15,6 +17,27 @@ if __name__ == '__main__':
 from review_access import private_file,Forbidden
 
 SCOPES={'generate','retarget','read'}
+DEFAULT_RATE_LIMIT = 600
+
+
+def gadget_rate_limit():
+    raw = os.environ.get('MOTIONFARM_GADGET_RATE_LIMIT')
+    if raw is None or not raw.strip():
+        return DEFAULT_RATE_LIMIT
+    value = int(raw)
+    if not 10 <= value <= 6000:
+        raise ValueError('MOTIONFARM_GADGET_RATE_LIMIT must be 10..6000')
+    return value
+
+
+class RateLimitExceeded(PermissionError):
+    def __init__(self, message, *, retry_after, limit, reset_at, remaining=0):
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after))
+        self.limit = int(limit)
+        self.reset_at = int(reset_at)
+        self.remaining = max(0, int(remaining))
+        self.reason = message
 
 class Keys:
     def __init__(self,root):
@@ -88,20 +111,32 @@ class Keys:
         now=time.time()
         with closing(self.db()) as db:
             row=db.execute('SELECT * FROM keys WHERE digest=? AND revoked=0 AND expires>?',(hashlib.sha256(raw.encode()).hexdigest(),now)).fetchone()
-        if row is None or (scope is not None and scope not in json.loads(row['scopes'])):raise Forbidden('密钥无效、已过期或权限不足')
+        if row is None:raise Forbidden('密钥无效、已过期或权限不足')
+        granted_scopes = frozenset(json.loads(row['scopes']))
+        if scope is not None and scope not in granted_scopes:raise Forbidden('密钥无效、已过期或权限不足')
         accounts=self.root/'review/accounts.sqlite3'
         with closing(sqlite3.connect(accounts.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
             user=db.execute('SELECT role,disabled,must_change,salt FROM users WHERE username=?',(row['owner'],)).fetchone()
         if not user or user[1] or user[2] or user[3]!=row['account_salt']:raise Forbidden('账户不可用、密码已变更或需要先修改临时密码')
+        limit=gadget_rate_limit()
         with closing(self.db()) as db,db:
             db.execute('BEGIN IMMEDIATE');minute=int(now//60)
             prior=db.execute('SELECT minute,count FROM rates WHERE id=?',(row['id'],)).fetchone()
             count=prior['count']+1 if prior and prior['minute']==minute else 1
-            if count>120:raise PermissionError('Gadget每分钟最多120次请求，请稍后重试')
+            if count>limit:
+                reset_at=(minute+1)*60
+                retry_after=max(1,int(math.ceil(reset_at-now)))
+                raise RateLimitExceeded(
+                    f'Gadget每分钟最多{limit}次请求，请在 {retry_after} 秒后重试',
+                    retry_after=retry_after,
+                    limit=limit,
+                    reset_at=reset_at,
+                    remaining=0,
+                )
             db.execute('INSERT OR REPLACE INTO rates VALUES(?,?,?)',(row['id'],minute,count))
             db.execute('UPDATE keys SET last_used=? WHERE id=?',(now,row['id']))
         # Even an administrator's API key is restricted to owner-scoped workflows.
-        return dict(username=row['owner'],role='user',must_change=False)
+        return dict(username=row['owner'],role='user',must_change=False,gadget_scopes=granted_scopes)
 
 
 def _write_key_file(path, secret):

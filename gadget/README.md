@@ -14,7 +14,7 @@ MCP 使用本地 stdio 子进程，调用远端 HTTPS。解压到稳定目录后
 
 - Codex：将 `codex-config.example.toml` 的配置段合并到 `~/.codex/config.toml`，不要覆盖其他配置。
 - Cursor：将 `cursor-mcp.example.json` 的 motionfarm 项合并到客户端 MCP 配置；也可从 Cursor 的 MCP 设置添加同样的本地命令。
-- 两者都启动 `python3 /绝对路径/MotionFarm-Gadget/motionfarm_mcp.py`；URL、密钥文件、输出目录通过 env 提供。
+- 两者都启动 `python3 /绝对路径/motionfarm-gadget/motionfarm_mcp.py`；URL、密钥文件、输出目录通过 env 提供。
 - 在 Codex/Cursor 本身选择你账户可用的模型。模型负责规划任务；工具只执行指定操作。
 
 模板不包含密钥，也不会自动修改客户端配置或创建账户。MCP 提供十四个独立工具：`get_prompt_guidance`、`check_motion_prompt`、`quality_report`、`list_tags`、`motionfarm_info`、`search_motions`、`get_motion`、`generate_motion`、`import_motion`、`retarget_motion`、`get_job`、`cancel_job`、`download_artifact`、`workflow_recovery`。
@@ -92,7 +92,7 @@ Gadget 的生成请求仅支持 `exact_english`，CLI、MCP 和清单均默认�
 | POST cancel | retarget | id=重定向作业ID |
 | GET download?id=作业ID | read | 重定向 NPZ |
 
-轮询间隔至少10秒；每密钥120请求/分钟；按服务端消息处理额度不足与队列繁忙。MCP 不自动轮询或隐式启动后续任务。密钥不提供服务器 shell、用户管理、库删除或自动生产管理权限。
+轮询间隔至少10秒；每密钥默认600请求/分钟（可通过服务端 `MOTIONFARM_GADGET_RATE_LIMIT` 调整）；按服务端 `Retry-After` 与消息处理额度不足与队列繁忙。MCP 不自动轮询或隐式启动后续任务。密钥不提供服务器 shell、用户管理、库删除或自动生产管理权限。
 
 ## 自检
 
@@ -119,7 +119,7 @@ python3 motionfarm.py search --tag-group 动作类型 --tag 行走 --tagged-by a
 
 本版本 MCP 标签能力为只读，现有 `read` 权限即可使用。标注通过 Gallery 完成。页面的输入建议显示词表前 200 项，仍可直接输入其他组名和标签名；MCP 可以分页获取全部词表。
 
-升级：下载 v0.9 客户端包，替换完整客户端文件（含指南和检查器），保留自己的 Key 文件、输出目录与 MCP 配置路径，然后重新连接 MCP。
+升级：下载 v0.9.2 客户端包，替换完整客户端文件（含指南和检查器），保留自己的 Key 文件、输出目录与 MCP 配置路径，然后重新连接 MCP。
 
 
 ## v0.4 quality, reproducibility and execution

@@ -448,7 +448,8 @@ def release_tick(root):
                 j=jobs.execute('SELECT owner,status FROM jobs WHERE id=?',(r['job_id'],)).fetchone()
                 if not j or j['owner']!=request['owner'] or j['status']!='done':raise ValueError('发布批次包含其他用户或未完成结果')
                 quality=json.loads((source/'quality.json').read_text())
-                if quality.get('export_allowed') is not True:raise ValueError('输出质量门禁未通过')
+                from retarget_quality import retarget_export_verified
+                if not retarget_export_verified(quality):raise ValueError('输出质量门禁未通过')
                 target=folder/'motions'/r['topic'];target.mkdir(parents=True,exist_ok=True)
                 filename=target/(r['motion_id']+'.npz')
                 if not filename.exists():os.link(source/'result.npz',filename)

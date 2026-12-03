@@ -45,9 +45,18 @@ def owner_folder(service,user):
 
 
 def write_json(path,value):
-    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as stream:
-        json.dump(value,stream,ensure_ascii=False,allow_nan=False)
-    os.replace(stream.name,path)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as stream:
+            tmp_name = stream.name
+            json.dump(value,stream,ensure_ascii=False,allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name,path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 def _enqueue(service,user,folder):
@@ -213,11 +222,12 @@ def run(service,user,folder):
                             raise ValueError(f'Kimodo 第 {index+1} 段重建失败')
                         if task.get('status') in TERMINAL_TASK_STATUSES:
                             raise ValueError(f'Kimodo 第 {index+1} 段重建失败')
-                        if task.get('candidates') and (
-                            not ops or all(op.get('status') == 'succeeded' for op in ops)
-                            or task.get('status') in ('completed', 'succeeded', 'done')
-                        ):
-                            raise ValueError(f'Kimodo 第 {index+1} 段重建候选未通过校验')
+                        if (not ops or all(op.get('status') == 'succeeded' for op in ops)
+                                or task.get('status') in ('completed', 'succeeded', 'done')):
+                            raise ValueError(
+                                f'Kimodo 第 {index+1} 段重建候选未通过校验' if task.get('candidates')
+                                else f'Kimodo 第 {index+1} 段未生成可用候选'
+                            )
                         if time.monotonic() >= deadline:
                             raise ValueError(f'Kimodo 第 {index+1} 段重建超时')
                         time.sleep(min(POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
@@ -248,8 +258,14 @@ def assemble(service,user,folder,manifest,motions):
         arrays,_=service.assets.load(service.owner(user),mid)
         overlap=part.get('overlap',int(i>0))
         keep=part.get('keep_frames',part['end']-part['start'])
-        pieces.append({key:arrays[key][overlap:overlap+keep]
-                       for key in ('native_keypoints3d','smpl_poses','native_transl')})
+        piece={key:arrays[key][overlap:overlap+keep].copy()
+               for key in ('native_keypoints3d','smpl_poses','native_transl')}
+        offset = part.get('root_offset_m')
+        if offset and any(float(v) != 0.0 for v in offset):
+            shift = np.asarray(offset, dtype=piece['native_transl'].dtype).reshape(1, 3)
+            piece['native_transl'] = piece['native_transl'] + shift
+            piece['native_keypoints3d'] = piece['native_keypoints3d'] + shift.reshape(1, 1, 3)
+        pieces.append(piece)
     joined={k:np.concatenate([p[k] for p in pieces]) for k in pieces[0]}
     joined.update(fps=np.asarray(30),parents=parents,rest_joints=rest)
     if len(joined['native_transl'])!=manifest['frames']:

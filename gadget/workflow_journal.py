@@ -23,7 +23,7 @@ def read_json(path):
     if path.is_symlink():raise ValueError('Unsafe journal file')
     if not path.exists():return None
     if not path.is_file() or path.stat().st_size>65536:raise ValueError('Journal record exceeds limit')
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding='utf-8'))
 
 def write_json(path,value):
     if path.is_symlink():raise ValueError('Unsafe journal file')

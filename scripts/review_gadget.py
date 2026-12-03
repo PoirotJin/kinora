@@ -2,7 +2,10 @@
 import base64
 import errno
 import hashlib
+import inspect
 import json
+import re
+import secrets as _secrets
 import stat
 from contextlib import closing
 from urllib.parse import parse_qs
@@ -11,7 +14,7 @@ from review_access import Forbidden,owner_of
 
 RECOVERY_HASH_BYTES = 32 * 1024 * 1024
 
-ROUTES={'identity':None,'recovery':'read','report':'read','retarget_report':'read','tags':'read','info':'read','generate':'generate','retarget':'retarget','download':'read','import':'retarget','cancel':'retarget','search':'read','motion':'read','source':'read','cancel_generate':'generate'}
+ROUTES={'identity':None,'recovery':'read','report':'read','retarget_report':'read','tags':'read','info':'read','generate':'generate','retarget':'retarget','retarget_batch':'retarget','retarget_batch_status':'read','events':'read','webhooks':'retarget','webhooks_revoke':'retarget','download':'read','import':'retarget','cancel':'retarget','search':'read','motion':'read','source':'read','cancel_generate':'generate'}
 ROUTES.update({'harness_capabilities':'read','harness_tasks':'read','harness_task':'read',
                'harness_create':'generate','harness_feedback':'generate','harness_step':'generate',
                'harness_cancel':'generate','harness_import':'generate'})
@@ -153,12 +156,16 @@ def handle_api(handler,parsed,write):
         return handler.send(200,vocabulary(handler.server.store,query))
     if name=='info' and not write:
         from retarget_robots import catalog
+        from gadget_keys import gadget_rate_limit
         retarget_limit=handler.server.retarget.user_concurrency_limit(user)
         return handler.send(200,dict(version='1',robots=catalog(),max_unfinished_per_user=retarget_limit,
             max_unfinished_retarget_per_user=retarget_limit,max_unfinished_generate_per_user=5,max_imports_per_user=None,
+            rate_limit_per_minute=gadget_rate_limit(),
+            batch_endpoints=dict(retarget_submit='retarget_batch',retarget_status='retarget_batch_status',max_submit_items=100,max_status_ids=200),
+            events_sse='events',webhooks=dict(endpoint='webhooks',revoke='webhooks_revoke'),
             import_format='SMPL-H NPZ: fps=30, native_keypoints3d[T,52,3], native_transl[T,3], smpl_poses[T,156]; 2<=T<=3600; meters; HY coordinates Y-up',
             workflows=['search → motion → source','generate → poll → source','generate → poll → retarget → poll → download','import → retarget → poll → download'],
-            gadget_version='0.9',**__import__('gadget_capabilities').capabilities(),tag_filters=['tag_group','tag','tagged_by'],prompt_modes=['exact_english'],rewrite_location='local_agent',search_mode='keyword_all_terms',
+            gadget_version='0.9.2',**__import__('gadget_capabilities').capabilities(),tag_filters=['tag_group','tag','tagged_by'],prompt_modes=['exact_english'],rewrite_location='local_agent',search_mode='keyword_all_terms',
             topics=handler.server.store.topics(),source_format='HY-compatible numeric SMPL-H NPZ',
             note='Local agent must rewrite to final English before submit. Server never rewrites Gadget prompts. Use A person, 12–70 English words. Embedding API and compute quotas still apply; local subscription cost is external/unknown.'))
     if name in ('search','motion','source') and not write:
@@ -177,7 +184,7 @@ def handle_api(handler,parsed,write):
         from review_custom import Custom
         custom=Custom(root)
         if write:
-            value=handler.body()
+            value=handler.body(limit=96*1024)
             if value.get('prompt_mode','exact_english')!='exact_english':raise ValueError('Gadget 任务必须由本地 agent 重写；请提交以 A person 开头的 12–70 词英文提示词，prompt_mode=exact_english。服务器不调用重写 API。')
             value['prompt_mode']='exact_english'
             return handler.send(202,custom.submit(value,user['username'],source='local_agent'))
@@ -203,6 +210,108 @@ def handle_api(handler,parsed,write):
             return handler.send(503,{'error':'服务器写入空间不足，请在空间恢复后重试。'})
         return handler.send(201,imported)
     queue=handler.server.retarget
+    if name=='events' and not write:
+        from gadget_events import stream_retarget_events
+        return stream_retarget_events(handler,queue,user,query)
+    if name=='webhooks':
+        from gadget_events import Webhooks
+        hooks=Webhooks(root)
+        if not write:return handler.send(200,{'webhooks':hooks.list(user['username'])})
+        return handler.send(201,hooks.create(user['username'],handler.body(limit=64*1024)))
+    if name=='webhooks_revoke' and write:
+        from gadget_events import Webhooks
+        return handler.send(200,Webhooks(root).revoke(user['username'],handler.body().get('id')))
+    if name=='retarget_batch_status':
+        if write:
+            value=handler.body(limit=64*1024)
+            ids=value.get('ids')
+        else:
+            ids=[item.strip() for part in query.get('ids',[]) for item in part.split(',') if item.strip()]
+        return handler.send(200,queue.get_many(ids,user))
+    if name=='retarget_batch' and write:
+        value=handler.body(limit=512*1024)
+        allowed_top={'items','robot','robot_version','preset_id','preset_version','parent_job_id','parameters','force_new','reuse_prior_parameters','webhook_url','webhook_secret'}
+        unknown=set(value)-allowed_top
+        if unknown:raise ValueError('不支持的批量重定向参数: '+', '.join(sorted(unknown)))
+        items=value.get('items')
+        if not isinstance(items,list) or not 1<=len(items)<=100:
+            raise ValueError('items 须为 1–100 个重定向项的列表')
+        defaults={k:value[k] for k in ('robot','robot_version','preset_id','preset_version','parent_job_id','parameters','force_new','reuse_prior_parameters') if k in value}
+        webhook_url=value.get('webhook_url')
+        webhook_secret=value.get('webhook_secret')
+        if webhook_secret is not None and webhook_url is None:
+            raise ValueError('webhook_secret 需要同时指定 webhook_url')
+        if webhook_url is not None:
+            from gadget_events import Webhooks, validate_webhook_url, validate_webhook_secret
+            validate_webhook_url(webhook_url)
+            validate_webhook_secret(webhook_secret)
+            Webhooks(root).check_capacity(user['username'])
+        submit_kwargs={'reuse_prior_parameters':True} if 'reuse_prior_parameters' in inspect.signature(queue.submit).parameters else {}
+        results=[];submitted_ids=[];terminal_rows=[];submitted=0;failed=0
+        for idx,raw_item in enumerate(items):
+            if not isinstance(raw_item,dict):
+                failed+=1;results.append({'index':idx,'ok':False,'status_code':400,'error':'条目必须为对象'})
+                continue
+            item=dict(defaults);item.update(raw_item)
+            if not item.get('id'):
+                item['id']=_secrets.token_hex(16)
+            mid=item.get('motion_id','')
+            try:
+                if not isinstance(mid,str) or not mid:
+                    raise ValueError('无效motion_id')
+                if mid.startswith('mimp'):
+                    from gadget_imports import Imports
+                    Imports(root).get(mid,user['username'])
+                    class _ImpStore:
+                        def detail(self,identifier):
+                            Imports(root).get(identifier,user['username']);return {'location':{'uploaded':True}}
+                    store=_ImpStore()
+                elif mid.startswith('ma_'):
+                    from review_access import require_motion_access
+                    asset_meta=require_motion_access(handler.server.store,mid,user)
+                    class _AssetStore:
+                        root=handler.server.store.root
+                        @staticmethod
+                        def detail(_identifier):
+                            return {'location':{'sha256':asset_meta['sha256']},'text':asset_meta.get('description',''),'parent_id':asset_meta.get('parent_id')}
+                    store=_AssetStore()
+                else:
+                    from gadget_library import detail
+                    detail(handler.server.store,mid,user)
+                    store=handler.server.store
+                item_kwargs=dict(submit_kwargs)
+                if 'reuse_prior_parameters' in item and 'reuse_prior_parameters' in inspect.signature(queue.submit).parameters:
+                    item_kwargs['reuse_prior_parameters']=bool(item.pop('reuse_prior_parameters'))
+                row=queue.submit(item,user,store,**item_kwargs)
+                submitted+=1;submitted_ids.append(row['id'])
+                if row.get('status') in ('done','failed','cancelled'):
+                    terminal_rows.append(row)
+                results.append({'index':idx,'id':row['id'],'motion_id':row['motion_id'],'ok':True,'status':row['status'],'job':row})
+            except Forbidden as exc:
+                failed+=1
+                results.append({'index':idx,'id':item.get('id'),'motion_id':mid,'ok':False,'status_code':403,'error':str(exc),'reason':str(exc)})
+            except PermissionError as exc:
+                failed+=1
+                msg=str(exc)
+                is_throttle=type(exc).__name__=='QuotaExceeded' or any(t in msg for t in ('频繁','繁忙','队列已满','每分钟最多'))
+                entry={'index':idx,'id':item.get('id'),'motion_id':mid,'ok':False,'status_code':429 if is_throttle else 403,'error':msg,'reason':msg}
+                if is_throttle:entry['retry_after_seconds']=int(getattr(exc,'retry_after',0) or 10)
+                results.append(entry)
+            except (ValueError,KeyError,TypeError) as exc:
+                failed+=1
+                results.append({'index':idx,'id':item.get('id'),'motion_id':mid,'ok':False,'status_code':400,'error':str(exc),'reason':str(exc)})
+        webhook_info=None
+        if webhook_url is not None and submitted_ids:
+            from gadget_events import Webhooks, notify_retarget_terminal
+            hook_req={'url':webhook_url,'job_ids':submitted_ids}
+            if webhook_secret is not None:hook_req['secret']=webhook_secret
+            webhook_info=Webhooks(root).create(user['username'],hook_req)
+            for row in terminal_rows:
+                notify_retarget_terminal(root,row,hooks=[webhook_info])
+        payload={'submitted':submitted,'failed':failed,'items':results,'job_ids':submitted_ids}
+        if webhook_info is not None:
+            payload['webhook']=webhook_info
+        return handler.send(202 if submitted else 400,payload)
     if name=='retarget':
         if not write:
             row = queue.get(key,user)
@@ -244,7 +353,10 @@ def handle_keys(handler,path,write,user):
         handler.server.auth.audit('gadget.key.create',user['username'],result['id'],handler.peer())
         return handler.send(201,result)
     if path=='/api/gadget/keys/revoke' and write:
-        key=handler.body().get('id');result=keys.revoke(user['username'],key)
+        key=handler.body().get('id')
+        if not isinstance(key,str) or not re.fullmatch('[a-f0-9]{24}',key):
+            raise ValueError('无效密钥 ID')
+        result=keys.revoke(user['username'],key)
         handler.server.auth.audit('gadget.key.revoke',user['username'],key,handler.peer())
         return handler.send(200,result)
     return handler.send(405,{'error':'Method not allowed'})

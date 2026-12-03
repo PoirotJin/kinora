@@ -19,7 +19,7 @@
         <label class="field" id="name-field"><span>姓名 / 称呼</span><input name="display_name" maxlength="80" autocomplete="name" required></label>
         <label class="field" id="reason-field"><span>申请说明（团队及用途）</span><input name="reason" maxlength="500" required></label>
         <label class="field" id="email-field" hidden><span>电子邮箱</span><input name="email" type="email" autocomplete="email" maxlength="254" required></label>
-        <label class="field" id="username-field"><span>用户名</span><input name="username" autocomplete="username" minlength="1" maxlength="40" pattern="[A-Za-z0-9_.\-]{1,40}" required><small>1–40 位字母、数字、点、下划线或短横线</small></label>
+        <label class="field" id="username-field"><span>用户名</span><input name="username" autocomplete="username" minlength="1" maxlength="40" pattern="[A-Za-z0-9_\-](?:[A-Za-z0-9_\-]|\.(?=[A-Za-z0-9_\-])){0,39}" required><small>1–40 位字母、数字、点、下划线或短横线（不能以点开头/结尾或连续两点）</small></label>
         <label class="field" id="password-field"><span>密码</span><input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required><small>至少 12 个字符</small></label>
         <label class="field" id="confirm-field"><span>确认密码</span><input name="confirm" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
         <p id="error" role="alert"></p>

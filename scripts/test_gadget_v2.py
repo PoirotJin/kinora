@@ -442,7 +442,7 @@ class GadgetTests(unittest.TestCase):
 
     def test_scopes_and_other_user_cancel(self):
         read=Keys(self.root).create('alice',{'scopes':['read']})['key']
-        self.assertEqual(self.call('info',key=read)['gadget_version'],'0.9')
+        self.assertEqual(self.call('info',key=read)['gadget_version'],'0.9.2')
         with self.assertRaises(urllib.error.HTTPError) as e:self.call('cancel_generate',{'id':'anything'},read)
         self.assertEqual(e.exception.code,403)
         Custom(self.root).submit(dict(request_id='bob_request',description='Walk forward slowly',n=1,duration=8),'bob')

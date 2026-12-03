@@ -1,6 +1,6 @@
 # 服务端入门
 
-下载 [Kinora Server 1.0.4 源码包](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.4/kinora-server-1.0.4.zip)（或直接克隆本仓库），解压后进入 `kinora-server-1.0.4/`。包内包含脱敏服务端源码、网页审阅界面、Gadget 0.9.1、依赖清单、`deploy/`（含 `nginx.conf`）、`deployment/` 服务模板和验收工具。
+下载 [Kinora Server 1.0.5 源码包](https://github.com/PoirotJin/kinora/releases/download/kinora-v1.0.5/kinora-server-1.0.5.zip)（或直接克隆本仓库），解压后进入 `kinora-server-1.0.5/`。包内包含脱敏服务端源码、网页审阅界面、Gadget 0.9.2、依赖清单、`deploy/`（含 `nginx.conf`）、`deployment/` 服务模板和验收工具。
 
 ## 先启动本机服务
 

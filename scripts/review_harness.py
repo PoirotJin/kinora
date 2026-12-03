@@ -262,4 +262,6 @@ def handle(handler, parsed, write, user):
     except (ApiQuotaExceeded, ResourceQuotaExceeded):
         raise
     except PermissionError as exc:
+        if exc.errno is not None:
+            raise
         raise Forbidden(str(exc)) from exc

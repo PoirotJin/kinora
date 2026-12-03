@@ -286,10 +286,27 @@ class Production:
             pass_fds=() if gpu_fd is None else (gpu_fd,),env=env)
         # A stop request lets the current API request / inference stage finish.
         # Collector checks STOP between stages and preserves completed records.
-        while child.poll() is None:
-            if folder and self.cancelled(job_id): (folder/'STOP').touch()
-            self.update(job_id)
-            time.sleep(1)
+        try:
+            while child.poll() is None:
+                try:
+                    if folder and self.cancelled(job_id): (folder/'STOP').touch()
+                    self.update(job_id)
+                except sqlite3.Error:
+                    pass
+                time.sleep(1)
+        finally:
+            if child.poll() is None:
+                if folder:
+                    try: (folder/'STOP').touch()
+                    except OSError: pass
+                try:
+                    child.terminate()
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+                except OSError:
+                    pass
         if self.cancelled(job_id): return False
         if child.returncode==75 and Path(arguments[0]).name=='qwen_motion_agent.py':
             return 75

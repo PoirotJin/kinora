@@ -313,27 +313,51 @@ class Library:
             return
         from g2h import capacity, resource_quota
         assets = self.service.assets
-        for version_id, ticket, size in reversed(created):
-            try:
-                with assets._db() as db:
-                    db.execute('DELETE FROM assets WHERE owner=? AND id=?', (self.owner, version_id))
-            except (OSError, sqlite3.Error):
-                pass
-            try:
-                folder = assets._folder(self.owner, version_id)
-                if folder.is_dir():
-                    shutil.rmtree(folder, ignore_errors=True)
-            except (OSError, ValueError):
-                pass
-            try:
-                capacity.release(self.store.root, size)
-            except (OSError, ValueError):
-                pass
-            try:
-                with closing(resource_quota.connect(self.store.root)) as db, db:
-                    db.execute('UPDATE reservations SET charged=0 WHERE id=?', (ticket + ':storage_bytes',))
-            except (OSError, sqlite3.Error):
-                pass
+        with self.write_lock('.materialize.lock'):
+            for version_id, ticket, size in reversed(created):
+                in_use = False
+                pattern = f'%{version_id}%'
+                try:
+                    with closing(self.store.reviews()) as rdb:
+                        if rdb.execute(
+                            'SELECT 1 FROM personal_asset_versions WHERE owner=? AND data LIKE ? LIMIT 1',
+                            (self.owner, pattern),
+                        ).fetchone():
+                            in_use = True
+                except (OSError, sqlite3.Error):
+                    in_use = True
+                if not in_use:
+                    try:
+                        with assets._db() as db:
+                            if db.execute(
+                                'SELECT 1 FROM assets WHERE owner=? AND id!=? AND metadata LIKE ? LIMIT 1',
+                                (self.owner, version_id, pattern),
+                            ).fetchone():
+                                in_use = True
+                    except (OSError, sqlite3.Error):
+                        in_use = True
+                if in_use:
+                    continue
+                try:
+                    with assets._db() as db:
+                        db.execute('DELETE FROM assets WHERE owner=? AND id=?', (self.owner, version_id))
+                except (OSError, sqlite3.Error):
+                    pass
+                try:
+                    folder = assets._folder(self.owner, version_id)
+                    if folder.is_dir():
+                        shutil.rmtree(folder, ignore_errors=True)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    capacity.release(self.store.root, size)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    with closing(resource_quota.connect(self.store.root)) as db, db:
+                        db.execute('UPDATE reservations SET charged=0 WHERE id=?', (ticket + ':storage_bytes',))
+                except (OSError, sqlite3.Error):
+                    pass
 
     def snapshot_artifact_path(self, mid, version_id):
         assets = self.service.assets

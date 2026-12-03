@@ -22,14 +22,18 @@ PATTERNS = ('topics/*/motions_*.pkl', 'topics/*/motions_*.mf.zip', 'review/gadge
 
 
 def atomic_json(path, data):
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
-    # Status metadata stays readable across root-run backup rotations.
-    public_status = path.name in ('latest.json', 'last_attempt.json', 'restore-evidence.json', 'verification.json', 'progress.json') or path.name.endswith('-summary.json')
-    if public_status and os.geteuid() == 0:
-        os.chown(temporary, -1, path.parent.stat().st_gid)
-    os.chmod(temporary, 0o640 if public_status else 0o600)
-    os.replace(temporary, path)
+    temporary = path.with_name(f'{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
+    try:
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        # Status metadata stays readable across root-run backup rotations.
+        public_status = path.name in ('latest.json', 'last_attempt.json', 'restore-evidence.json', 'verification.json', 'progress.json') or path.name.endswith('-summary.json')
+        if public_status and os.geteuid() == 0:
+            os.chown(temporary, -1, path.parent.stat().st_gid)
+        os.chmod(temporary, 0o640 if public_status else 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     if path.name in ('latest.json','last_attempt.json'):
         summary={k:v for k,v in data.items() if k not in ('files','skipped')}
         summary.update(file_count=len(data.get('files',[])),skipped_count=len(data.get('skipped',[])))
@@ -350,8 +354,17 @@ if __name__ == '__main__':
             from g2h.storage_tiers import cold_root
             try:
                 result = backup(args.root, config['target'], cold_root(args.root), config.get('max_bytes', 30_000_000_000), config.get('rate', 25_000_000), config.get('max_files', 20000))
+            except BlockingIOError:
+                raise
             except Exception as exc:
-                atomic_json(Path(config['target']) / 'last_attempt.json', dict(created=time.time(), complete=False, error=str(exc), files=[], skipped=[]))
+                target_dir = Path(config['target'])
+                if target_dir.is_dir():
+                    try:
+                        with (target_dir / 'backup.lock').open('a') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            atomic_json(target_dir / 'last_attempt.json', dict(created=time.time(), complete=False, error=str(exc), files=[], skipped=[]))
+                    except OSError:
+                        pass
                 raise
         else:
             result = restore(config['target'], args.snapshot, args.destination, args.sample)

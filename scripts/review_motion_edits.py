@@ -308,9 +308,12 @@ class MotionEdits:
                         cancelled=lambda: self._cancelled(row) or bool(stop and stop.is_set()))
                     self._finish(row, output, edit, folder)
                     used = sum(p.stat().st_size for p in folder.iterdir() if p.is_file())
+                    used += sum(p.stat().st_size for p in (source,output,metadata_path(output),features,metadata_path(features)) if p.is_file())
                     result = self.get(row['owner'], key)['result']
                     if result.get('asset'):
                         used += MotionAssets(self.root).artifact_path(row['owner'], result['asset']['motion_id']).stat().st_size
+                    capacity.commit(max(0, used - initial_bytes))
+                    capacity = None
             except InterruptedError:
                 self.update(key, status='cancelled', message='修复已停止，原动作保持不变')
             except (resource_quota.QuotaExceeded, CapacityUnavailable) as exc:
@@ -335,8 +338,13 @@ class MotionEdits:
                 used = sum(p.stat().st_size for p in folder.iterdir() if p.is_file())
                 used += sum(p.stat().st_size for p in (source,output,metadata_path(output),features,metadata_path(features)) if p.is_file())
                 asset = MotionAssets(self.root).find_request(row['owner'],key)
-                if asset: used += MotionAssets(self.root).artifact_path(row['owner'],asset['motion_id']).stat().st_size
-                if capacity is not None: capacity.commit(max(0,used-initial_bytes))
+                if asset:
+                    try:
+                        used += MotionAssets(self.root).artifact_path(row['owner'],asset['motion_id']).stat().st_size
+                    except (OSError, ValueError):
+                        pass
+                if capacity is not None and final_status in ('completed', 'cancelled', 'failed'):
+                    capacity.commit(max(0, used - initial_bytes))
                 if reserved:
                     settled = ({'motion_seconds':(request['window']['frames'] + (75 if request.get('staged_bridge') else 0))/30,
                                 'gpu_seconds':time.monotonic()-started, 'storage_bytes':used}

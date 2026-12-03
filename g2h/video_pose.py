@@ -111,7 +111,7 @@ def fit_observations(world, confidence, shots):
     return dict(smpl_poses=local.reshape(-1,156),native_transl=root-rest[0]),reliability,reports
 
 
-def scene_conditions(arrays, reliability, shots, first, end):
+def scene_conditions(arrays, reliability, shots, first, end, *, return_offset=False):
     """Resample observed FK poses as world-space Kimodo keys for a bounded segment."""
     from .human_rig import load
 
@@ -156,14 +156,18 @@ def scene_conditions(arrays, reliability, shots, first, end):
             pick = [interior[round(k * (len(interior) - 1) / (keep - 1))] for k in range(keep)]
         sorted_anchors = [sorted_anchors[0], *pick, sorted_anchors[-1]]
     seg_roots = roots.copy()
+    root_offset_m = [0.0, 0.0, 0.0]
     anchor_xz = seg_roots[sorted_anchors][:, [0, 2]]
     if float(np.max(np.abs(anchor_xz))) > 99.0:
         origin_xz = 0.5 * (anchor_xz.min(axis=0) + anchor_xz.max(axis=0))
+        root_offset_m[0] = float(origin_xz[0])
+        root_offset_m[2] = float(origin_xz[1])
         seg_roots[:, 0] = np.clip(seg_roots[:, 0] - origin_xz[0], -99.5, 99.5)
         seg_roots[:, 2] = np.clip(seg_roots[:, 2] - origin_xz[1], -99.5, 99.5)
     anchor_y = seg_roots[sorted_anchors, 1]
     if float(np.max(np.abs(anchor_y))) > 99.0:
         origin_y = 0.5 * (float(anchor_y.min()) + float(anchor_y.max()))
+        root_offset_m[1] = float(origin_y)
         seg_roots[:, 1] = np.clip(seg_roots[:, 1] - origin_y, -99.5, 99.5)
 
     chunks = []
@@ -226,8 +230,9 @@ def scene_conditions(arrays, reliability, shots, first, end):
     if frames<duration*30:
         keys.append(dict(keys[-1],frame=duration*30-1))
         route.append(dict(route[-1],frame=duration*30-1))
-    return dict(duration=duration,
-                text='A person performs the recorded movement, following the observed limb poses, body turns and foot timing.',
-                scene=dict(kind='human_interaction_v1',
-                           objects=[obj],
-                           keyframes=keys,waypoints=route,contacts=[]))
+    result = dict(duration=duration,
+                  text='A person performs the recorded movement, following the observed limb poses, body turns and foot timing.',
+                  scene=dict(kind='human_interaction_v1',
+                             objects=[obj],
+                             keyframes=keys,waypoints=route,contacts=[]))
+    return (result, root_offset_m) if return_offset else result

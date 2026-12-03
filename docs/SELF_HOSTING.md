@@ -105,7 +105,7 @@ SQLITE_TMPDIR="$PWD/runtime/farm/tmp" .retarget-venv/bin/python scripts/producti
 
 ## 9. Gadget
 
-服务端源码 `gadget/` 与桌面端下载的 `gadget-kit.zip` 在 `1.0.0-beta.3` 中均为 Gadget `0.9.1`。修改初始密码后，由管理员或用户本人签发个人 Key：
+服务端源码 `gadget/` 与桌面端下载的 `gadget-kit.zip` 在 `1.0.5` 中均为 Gadget `0.9.2`。修改初始密码后，由管理员或用户本人签发个人 Key：
 
 ```bash
 .retarget-venv/bin/python scripts/gadget_keys.py --root runtime/farm --owner admin create \
@@ -142,7 +142,7 @@ distilbert/  # 完整的本地 tokenizer / config / model 文件
 
 ## Optional Accelerated Retargeting Runtime
 
-For faster `unitree_g1_23dof` retargeting on macOS arm64 (Python 3.13), install the optional prebuilt wheel from the `kinora-v1.0.4` release into `.retarget-venv` (Ubuntu x86_64 automatically uses the built-in standard offline kinematic solver until the `2.0.1` Linux wheel is built):
+For faster `unitree_g1_23dof` retargeting on macOS arm64 (Python 3.13), install the optional prebuilt wheel from the `kinora-v1.0.5` release into `.retarget-venv` (Ubuntu x86_64 automatically uses the built-in standard offline kinematic solver until the `2.0.1` Linux wheel is built):
 
 ```bash
 .retarget-venv/bin/python -m pip install --no-deps kinora_retarget_accel-2.0.1-*.whl

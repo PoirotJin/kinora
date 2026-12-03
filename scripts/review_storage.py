@@ -25,8 +25,14 @@ class Storage:
         self.folder=self.root/'review/storage';self.folder.mkdir(parents=True,exist_ok=True)
         self.path=self.folder/'storage.sqlite3';self.stop=threading.Event();self.snapshot={};self.last_auto=0
         self.reconciler=Reconciler(self.root)
-        self.cold=cold_root(self.root)
-        self.cold_reconciler=Reconciler(self.cold) if self.cold else None
+        try:
+            self.cold=cold_root(self.root)
+            self.cold_reconciler=Reconciler(self.cold) if self.cold else None
+            self.cold_error=None
+        except (RuntimeError,OSError,ValueError) as exc:
+            self.cold=None
+            self.cold_reconciler=None
+            self.cold_error=str(exc)
         with closing(self.db()) as db:
             db.executescript('''PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,topic TEXT,shard INTEGER,kind TEXT,status TEXT,
@@ -144,6 +150,17 @@ class Storage:
                     if not hot_done:
                         hot_done=self.reconciler.step(seconds=.25,max_entries=8000)
                     data=capacity_status(self.root,initialize=False)
+                    if self.cold_reconciler is None:
+                        try:
+                            detected_cold=cold_root(self.root)
+                            if detected_cold is not None:
+                                self.cold=detected_cold
+                                self.cold_reconciler=Reconciler(self.cold)
+                                self.cold_error=None
+                                cold_done=False
+                        except (RuntimeError,OSError,ValueError) as exc:
+                            self.cold_error=str(exc)
+                            raise
                     if self.cold_reconciler:
                         cold_root(self.root)  # fail closed if the data disk is unmounted
                         if not cold_done:

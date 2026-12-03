@@ -69,6 +69,7 @@ def _read_npz(raw):
         names={m.filename[:-4] for m in members if m.filename.endswith('.npy')}
         if len(names)!=len(members) or not FIELDS<=names or not names<=FIELDS|OPTIONAL:raise ValueError('NPZ包含不支持或重复的数值字段')
         if any(member.flag_bits & 1 for member in members):raise ValueError('NPZ 压缩文件不能加密。')
+        if any(member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for member in members):raise ValueError('NPZ 仅支持标准存储或 Deflate 压缩。')
         if sum(m.file_size for m in members)>MAX_BYTES:raise ValueError('解压后NPZ超出限制')
         shapes={}
         for member in members:
@@ -78,11 +79,19 @@ def _read_npz(raw):
                 elif version==(2,0):shape,order,dtype=np.lib.format.read_array_header_2_0(stream)
                 else:raise ValueError('不支持的NPY版本')
                 scene_field = member.filename == 'scene_spec_json.npy'
+                parents_field = member.filename == 'parents.npy'
+                fps_field = member.filename == 'fps.npy'
                 if scene_field:
                     if len(shape) != 1 or dtype != np.uint8:
                         raise ValueError('无效人体场景 NPZ 字段')
-                elif dtype.kind not in 'fi' or dtype.itemsize>8 or len(shape)>3:
-                    raise ValueError('仅接受数值数组')
+                elif parents_field:
+                    if dtype.kind not in 'iu' or dtype.itemsize>8 or len(shape)>3:
+                        raise ValueError('仅接受数值数组')
+                elif fps_field:
+                    if dtype.kind not in 'fi' or dtype.itemsize>8 or len(shape)>3:
+                        raise ValueError('仅接受数值数组')
+                elif dtype.kind != 'f' or dtype.itemsize>8 or len(shape)>3:
+                    raise ValueError('仅接受浮点数值数组')
                 size=1
                 for n in shape:
                     if not 1<=n<=(MAX_SCENE_BYTES if scene_field else MAX_FRAMES):raise ValueError('无效数组维度')
@@ -98,7 +107,7 @@ def _read_npz(raw):
         decode(arrays['scene_spec_json'], frames)
     if not all(np.isfinite(a).all() for a in arrays.values()):raise ValueError('数组包含NaN/Infinity')
     if float(arrays['fps'].reshape(-1)[0])!=30:raise ValueError('当前重定向器要求30 FPS，请先在本地转换')
-    if max(float(np.abs(arrays[k]).max()) for k in FIELDS)>100000:raise ValueError('数值范围异常')
+    if max(float(np.abs(arrays[k].astype(np.float64)).max()) for k in FIELDS)>100000:raise ValueError('数值范围异常')
     for name,shape in {'root_origin':(3,), 'rest_joints':(52,3), 'parents':(52,)}.items():
         if name in arrays and arrays[name].shape!=shape:raise ValueError('Invalid optional geometry: '+name)
     if 'parents' in arrays:

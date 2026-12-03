@@ -60,8 +60,12 @@ def search(store, user, query):
     if not math.isfinite(low) or not math.isfinite(high) or not 0<=low<=high or len(author)>40:raise ValueError('无效作者或时长筛选')
     if quality not in ('','not_checked','incomplete','issues','failed','screened'):raise ValueError('无效源动作质量筛选')
     if robot:
-        from retarget_robots import robot_spec
-        robot_spec(robot)
+        if isinstance(robot, str) and re.fullmatch(r'robot_[0-9a-f]{32}', robot):
+            from custom_robots import CustomRobots
+            CustomRobots(store.root, user).get(robot)
+        else:
+            from retarget_robots import robot_spec
+            robot_spec(robot)
     if collection:
         return _search_collection(store,user,query,after,limit,low,high)
     # Keyset windows bound the work even when no keyword matches. Callers can

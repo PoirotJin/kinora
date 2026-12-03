@@ -136,7 +136,7 @@ def _matrix(db, generation=None):
         for old in list(_MATRIX):
             if old[0] == key[0] and old != key:
                 del _MATRIX[old]
-        state = _MATRIX.get(key) or dict(cursor=0, ids={}, chunks=[], matrix=np.zeros((0, dimensions), '<f4'))
+        state = _MATRIX.get(key) or dict(cursor=0, ids={}, matrix=np.zeros((0, dimensions), '<f4'))
         rows = json.loads(db.execute('SELECT json_group_array(json_array(number,text_id,hex(vector))) '
             'FROM (SELECT number,text_id,vector FROM embeddings WHERE number>? ORDER BY number)',
             (state['cursor'],)).fetchone()[0])
@@ -145,10 +145,11 @@ def _matrix(db, generation=None):
             if values.shape[1] != dimensions:
                 raise LookupError('向量维度与配置不一致')
             base = len(state['matrix'])
+            new_matrix = np.concatenate([state['matrix'], values])
+            new_ids = dict(state['ids'])
             for offset, (_, text_id, _) in enumerate(rows):
-                state['ids'][text_id] = base + offset
-            state['matrix'] = np.concatenate([state['matrix'], values])
-            state['cursor'] = rows[-1][0]
+                new_ids[text_id] = base + offset
+            state = dict(cursor=rows[-1][0], ids=new_ids, matrix=new_matrix)
         _MATRIX[key] = state
         return model, dimensions, state
 

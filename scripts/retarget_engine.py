@@ -107,6 +107,15 @@ def run(root,key,mid,frame_limit=None,robot='unitree_g1_23dof'):
     with closing(sqlite3.connect(root/'prompts.sqlite3')) as db:record=read_motion(db,root,mid)
     motion=record['motion'];fps=float(motion['fps'])
     if fps!=30:raise ValueError('当前 Holosoma 适配器要求 30 FPS，避免静默改变动作速度')
+    from retarget_preprocess import trim_leading_tpose
+    motion,preprocess_info=trim_leading_tpose(motion)
+    if preprocess_info.get('trimmed'):
+        print(
+            f"Preprocess: trimmed leading T-pose frame 0 ({preprocess_info['reason']}, "
+            f"f0->f1 root_step={preprocess_info['f0_f1_root_step_m']:.4f}m, "
+            f"frames {preprocess_info['original_frames']}->{preprocess_info['new_frames']})",
+            flush=True,
+        )
     from g2h.human_rig import motion_rig
     template,_=motion_rig(motion)
     world=world_points(motion,template)

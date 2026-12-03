@@ -28,7 +28,7 @@ class PromptHarnessTests(unittest.TestCase):
             mcp.serve(io.StringIO(json.dumps(dict(jsonrpc='2.0',id=1,method='initialize'))+'\n'),out)
         response=json.loads(out.getvalue())['result']
         self.assertIn(prompt_guidance()['guide'],response['instructions'])
-        self.assertEqual(response['serverInfo']['version'],'0.9.1')
+        self.assertEqual(response['serverInfo']['version'],'0.9.2')
 
     def test_invalid_formats_cannot_submit(self):
         for text in ('A person walks.',TEXT+'\n',TEXT+'中文',TEXT+' русский',TEXT+' 日本語','A person '+'word '*69,'A person '+('x'*100+' ')*12):

@@ -114,6 +114,7 @@ def couple_grasped_objects(arrays, scene, rest, parents):
     if not isinstance(attachments, list):
         raise ValueError('无效的物体绑定列表')
     if not attachments:
+        human_interaction.check(updated_scene, frames)
         updated_arrays['scene_spec_json'] = human_interaction.encode(updated_scene)
         return updated_arrays, updated_scene, {
             'version': VERSION, 'coupled': 0, 'max_slip_m': 0.0, 'attachments': []
@@ -265,26 +266,27 @@ def couple_grasped_objects(arrays, scene, rest, parents):
 
         next_start = next_start_by_orig[orig_idx]
         hold_end = min(frames, next_start) if next_start is not None else frames
-        if end_frame < hold_end:
-            last_pos = cur_centers[end_frame - 1].copy()
-            if mode == 'place':
-                floor_y = float(obj['size_m'][1]) / 2.0
-                drop_len = min(15, hold_end - end_frame)
-                for k in range(hold_end - end_frame):
-                    f = end_frame + k
-                    if k < drop_len:
-                        u = (k + 1) / float(drop_len)
-                        s = 3.0 * u * u - 2.0 * u * u * u
-                        y = last_pos[1] * (1.0 - s) + floor_y * s
-                    else:
-                        y = floor_y
-                    cur_centers[f] = [last_pos[0], y, last_pos[2]]
-            else:
-                cur_centers[end_frame:hold_end] = last_pos
-            if not has_track and hold_end < frames:
-                cur_centers[hold_end:] = cur_centers[hold_end - 1]
-        elif not has_track and end_frame < frames:
-            cur_centers[end_frame:] = cur_centers[end_frame - 1]
+        if end_frame >= last_end_by_obj.get(oid, 0):
+            if end_frame < hold_end:
+                last_pos = cur_centers[end_frame - 1].copy()
+                if mode == 'place':
+                    floor_y = float(obj['size_m'][1]) / 2.0
+                    drop_len = min(15, hold_end - end_frame)
+                    for k in range(hold_end - end_frame):
+                        f = end_frame + k
+                        if k < drop_len:
+                            u = (k + 1) / float(drop_len)
+                            s = 3.0 * u * u - 2.0 * u * u * u
+                            y = last_pos[1] * (1.0 - s) + floor_y * s
+                        else:
+                            y = floor_y
+                        cur_centers[f] = [last_pos[0], y, last_pos[2]]
+                else:
+                    cur_centers[end_frame:hold_end] = last_pos
+                if not has_track and hold_end < frames:
+                    cur_centers[hold_end:] = cur_centers[hold_end - 1]
+            elif not has_track and end_frame < frames:
+                cur_centers[end_frame:] = cur_centers[end_frame - 1]
 
         must_keep_map[oid].update({
             max(0, start_frame - 1), start_frame, end_frame - 1,
@@ -312,13 +314,28 @@ def couple_grasped_objects(arrays, scene, rest, parents):
         actual = human_interaction.object_centers(obj, frames)
         box_rot = Rotation.from_euler('y', obj['heading_deg'], degrees=True)
         box_inv = box_rot.inv()
+        kept_keyframes = []
         for kf in updated_scene.get('keyframes', []):
             if kf.get('object_id') != oid:
+                kept_keyframes.append(kf)
                 continue
             f = int(kf['frame'])
             orig_world = orig_centers_map[oid][f] + box_rot.apply(kf['pelvis_offset_m'])
             new_offset = box_inv.apply(orig_world - actual[f])
-            kf['pelvis_offset_m'] = [round(float(v), 6) for v in new_offset]
+            rounded = [round(float(v), 6) for v in new_offset]
+            limit = 5.0 if f > 0 else 300.0
+            if f > 0 and max(abs(v) for v in rounded) > limit:
+                continue
+            if f == 0 and (abs(rounded[1]) > 5.0 or abs(rounded[0]) > limit or abs(rounded[2]) > limit):
+                rounded = [
+                    float(np.clip(rounded[0], -limit, limit)),
+                    float(np.clip(rounded[1], -5.0, 5.0)),
+                    float(np.clip(rounded[2], -limit, limit)),
+                ]
+            kf['pelvis_offset_m'] = rounded
+            kept_keyframes.append(kf)
+        if 'keyframes' in updated_scene:
+            updated_scene['keyframes'] = kept_keyframes
 
     final_world = _world_joints(updated_arrays, rest)
     final_centers = {
@@ -354,6 +371,7 @@ def couple_grasped_objects(arrays, scene, rest, parents):
             'passed': max_slip < 0.001,
         })
 
+    human_interaction.check(updated_scene, frames)
     updated_arrays['scene_spec_json'] = human_interaction.encode(updated_scene)
     audit = {
         'version': VERSION,
@@ -436,18 +454,10 @@ def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
 
     start_frame = attachment_spec.get('start_frame')
     end_frame = attachment_spec.get('end_frame')
-    if isinstance(start_frame, bool) or isinstance(end_frame, bool):
+    if start_frame is not None and type(start_frame) is not int:
         raise ValueError('无效的抓取帧区间')
-    if start_frame is not None:
-        try:
-            start_frame = int(start_frame)
-        except (TypeError, ValueError) as exc:
-            raise ValueError('无效的抓取帧区间') from exc
-    if end_frame is not None:
-        try:
-            end_frame = int(end_frame)
-        except (TypeError, ValueError) as exc:
-            raise ValueError('无效的抓取帧区间') from exc
+    if end_frame is not None and type(end_frame) is not int:
+        raise ValueError('无效的抓取帧区间')
     auto_detect = bool(attachment_spec.get('auto_detect', True))
     if start_frame is None or end_frame is None:
         det_start, det_end = (_detect_grasp_window(world, fwd_xz) if auto_detect
@@ -475,7 +485,8 @@ def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
 
     if auto_place or overlaps_pelvis:
         fwd = fwd_xz[start_frame]
-        yaw_deg = round(float(np.rad2deg(np.arctan2(fwd[0], fwd[1]))), 4)
+        preserve_heading = 'asset_version' in obj
+        yaw_deg = float(obj['heading_deg']) if preserve_heading else round(float(np.rad2deg(np.arctan2(fwd[0], fwd[1]))), 4)
         pel_xz = world[start_frame, 0, [0, 2]]
         cx, cz = (pel_xz + fwd * (bz / 2.0 + 0.34)).tolist()
         sh0, sh1 = world[start_frame, 16], world[start_frame, 17]
@@ -495,7 +506,8 @@ def attach_object_to_motion(arrays, objects, attachment_spec, rest, parents):
             orig_mid_y = float(0.5 * (world[start_frame, 20, 1] + world[start_frame, 21, 1]))
             cy = max(by / 2.0, min(sh_y - 0.12, max(0.55, orig_mid_y)))
         obj['center_m'] = [round(cx, 6), round(cy, 6), round(cz, 6)]
-        obj['heading_deg'] = yaw_deg
+        if not preserve_heading:
+            obj['heading_deg'] = yaw_deg
         obj.pop('trajectory', None)
 
     yaw0 = round(float(np.rad2deg(np.arctan2(fwd_xz[0, 0], fwd_xz[0, 1]))), 4)

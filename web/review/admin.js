@@ -48,9 +48,11 @@ async function loadAdminUsers(){
     try{const result=await api(path,{method:'POST',body:'{}'});if(!adminActive(account,session))return;if(result.temporary_password)$('new-user-secret').textContent='用户名：'+result.username+'\n临时密码：'+result.temporary_password+'\n请私下交给该用户；首次登录必须修改密码。';await loadAdminUsers();if(adminActive(account,session))notice(extra);}
     catch(error){if(adminActive(account,session))notice(error.message,true);}
    };
-   if(person.username!=='jfc'){const toggle=document.createElement('button');toggle.textContent=person.disabled?'启用':'停用';toggle.onclick=()=>act('/api/users/'+person.username+'/'+(person.disabled?'enable':'disable'),person.disabled?'启用':'停用',person.disabled?'账户已启用':'账户已停用并踢出会话');actions.append(toggle);}
-   const kick=document.createElement('button');kick.textContent='踢出全部会话';kick.onclick=()=>act('/api/users/'+person.username+'/kick','踢出全部会话','已踢出会话');actions.append(kick);
-   const reset=document.createElement('button');reset.textContent='重置密码';reset.onclick=()=>act('/api/users/'+person.username+'/reset','重置密码','已重置为临时密码');actions.append(reset);
+   if(person.username!==account.username&&person.username!=='jfc'){
+    const toggle=document.createElement('button');toggle.textContent=person.disabled?'启用':'停用';toggle.onclick=()=>act('/api/users/'+encodeURIComponent(person.username)+'/'+(person.disabled?'enable':'disable'),person.disabled?'启用':'停用',person.disabled?'账户已启用':'账户已停用并踢出会话');actions.append(toggle);
+    const kick=document.createElement('button');kick.textContent='踢出全部会话';kick.onclick=()=>act('/api/users/'+encodeURIComponent(person.username)+'/kick','踢出全部会话','已踢出会话');actions.append(kick);
+    const reset=document.createElement('button');reset.textContent='重置密码';reset.onclick=()=>act('/api/users/'+encodeURIComponent(person.username)+'/reset','重置密码','已重置为临时密码');actions.append(reset);
+   }
    wrap.append(actions);$('admin-users').append(wrap);
   }
  }catch(error){if(active())notice(error.message,true);}

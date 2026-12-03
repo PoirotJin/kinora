@@ -2,7 +2,7 @@
   "mcpServers": {
     "motionfarm": {
       "command": "python3",
-      "args": ["/ABSOLUTE/PATH/MotionFarm-Gadget/motionfarm_mcp.py"],
+      "args": ["/ABSOLUTE/PATH/motionfarm-gadget/motionfarm_mcp.py"],
       "env": {
         "MOTIONFARM_URL": "https://your-kinora.example.com:8765",
         "MOTIONFARM_API_KEY_FILE": "/ABSOLUTE/PATH/motionfarm-key.txt",

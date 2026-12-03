@@ -8,8 +8,9 @@ from g2h.motion_semantics import for_record, message
 
 def source_record(root, mid):
     from g2h.farm_index import read_motion
-    with closing(sqlite3.connect('file:'+str(root/'prompts.sqlite3')+'?mode=ro',uri=True)) as db:
-        return read_motion(db,root,mid)
+    path = (root / 'prompts.sqlite3').resolve()
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        return read_motion(db, root, mid)
 
 
 def source_scene(record):

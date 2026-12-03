@@ -79,7 +79,7 @@ def main():
         for field in fields:
             a=np.asarray(getattr(model,field));identity.update(field.encode());identity.update(str(a.shape).encode());identity.update(a.tobytes())
         metadata['robot_collision_identity']=dict(kind='compiled-collision-and-joints-sha256',sha256=identity.hexdigest(),fields=list(fields))
-        metadata['adapter_sources']={name:hashlib.sha256((P/'scripts'/name).read_bytes()).hexdigest() for name in ('retarget_engine.py','retarget_pose.py','retarget_parameters.py','retarget_limits.py','robot_dynamics.py','robot_diagnostics.py','retarget_quality.py','retarget_clearance.py','retarget_dispatch.py','fast_retarget_engine.py','custom_robot_engine.py','custom_robot_profiles.py','custom_robot_profile_compile.py')}
+        metadata['adapter_sources']={name:hashlib.sha256((P/'scripts'/name).read_bytes()).hexdigest() for name in ('retarget_engine.py','retarget_preprocess.py','retarget_pose.py','retarget_parameters.py','retarget_limits.py','robot_dynamics.py','robot_diagnostics.py','retarget_quality.py','retarget_clearance.py','retarget_dispatch.py','fast_retarget_engine.py','custom_robot_engine.py','custom_robot_profiles.py','custom_robot_profile_compile.py')}
         metadata['runtime']=dict(python=sys.version.split()[0],numpy=np.__version__,mujoco=mujoco.__version__)
         arrays['metadata']=np.array(json.dumps(metadata,ensure_ascii=False));np.savez_compressed(folder/'result.checked.npz',**arrays);os.replace(folder/'result.checked.npz',folder/'result.npz')
         preview=json.loads((folder/'preview.json').read_text());preview['metadata']=metadata;(folder/'preview.json').write_text(json.dumps(preview))

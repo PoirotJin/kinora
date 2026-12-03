@@ -61,7 +61,7 @@ def shard_complete(folder, number, raw_size, archive_size):
     from g2h.cold_storage import archive_path
     try:
         return archive_path(folder,number).stat().st_size>=archive_size
-    except FileNotFoundError:
+    except (FileNotFoundError,RuntimeError,OSError):
         return False
 
 

@@ -19,9 +19,18 @@ TLS_KEY=FOLDER/'tls'/'key.pem'
 def running_pid():
     try:
         pid=int((FOLDER/'server.pid').read_text())
-        args=Path('/proc/%d/cmdline'%pid).read_bytes().split(b'\0')
-        return pid if str(ROOT/'scripts/review_server.py').encode() in args else None
-    except (OSError,ValueError): return None
+        if pid<=0:return None
+        proc_cmd=Path('/proc/%d/cmdline'%pid)
+        if proc_cmd.exists():
+            args=proc_cmd.read_bytes().split(b'\0')
+            return pid if str(ROOT/'scripts/review_server.py').encode() in args else None
+        os.kill(pid,0)
+        if os.name=='nt':
+            out=subprocess.check_output(['wmic','process','where',f'ProcessId={pid}','get','CommandLine'],text=True,stderr=subprocess.DEVNULL)
+        else:
+            out=subprocess.check_output(['ps','-p',str(pid),'-o','command='],text=True,stderr=subprocess.DEVNULL)
+        return pid if 'review_server.py' in out else None
+    except (OSError,ValueError,subprocess.SubprocessError): return None
 
 
 def scheme(secure):
@@ -71,7 +80,7 @@ def main():
         os.chmod(TLS_CERT,0o600);os.chmod(TLS_KEY,0o600)
         print(json.dumps({'cert':str(TLS_CERT),'key':str(TLS_KEY)}));return
     cert=args.tls_cert or (TLS_CERT if TLS_CERT.exists() else None)
-    key=args.tls_key or (TLS_KEY if TLS_KEY.exists() else None)
+    key=args.tls_key or (TLS_KEY if args.tls_cert is None and TLS_KEY.exists() else None)
     secure=bool(cert)
     if args.action=='stop':
         if pid:
@@ -83,7 +92,11 @@ def main():
             (FOLDER/'server.pid').unlink(missing_ok=True)
         print('Review server stopped');return
     if args.action=='start' and pid is None:
-        with socket.socket() as probe:
+        try:
+            family=socket.AF_INET6 if ipaddress.ip_address(args.host).version==6 else socket.AF_INET
+        except ValueError:
+            family=socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
             probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             probe.bind((args.host,args.port))
         command=[sys.executable,'-u',str(ROOT/'scripts/review_server.py'),'--host',args.host,'--port',str(args.port)]
@@ -100,7 +113,10 @@ def main():
         pid=child.pid
         (FOLDER/'address.json').write_text(json.dumps(dict(host=args.host,port=args.port,tls=secure,origins=origin)))
     address=json.loads((FOLDER/'address.json').read_text()) if (FOLDER/'address.json').exists() else dict(host=args.host,port=args.port)
-    url='%s://%s:%s/'%(scheme(address.get('tls',secure)),address['host'],address['port'])
+    host_display=address['host']
+    if ':' in host_display and not host_display.startswith('['):
+        host_display='['+host_display+']'
+    url='%s://%s:%s/'%(scheme(address.get('tls',secure)),host_display,address['port'])
     if args.action=='access-url':
         if pid is None: raise RuntimeError('Start the review server first')
         print(url)

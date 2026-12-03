@@ -324,7 +324,7 @@ class Custom:
         self.revoke_inactive()
         with closing(self.db()) as db:
             prep=db.execute("SELECT 1 FROM requests WHERE status IN ('queued','preparing') AND retry_at<=? LIMIT 1",(time.time(),)).fetchone()
-            ready=db.execute("SELECT 1 FROM requests WHERE status IN ('ready','running') AND cancel=0 AND retry_at<=? LIMIT 1",(time.time(),)).fetchone()
+            ready=db.execute("SELECT 1 FROM requests WHERE status IN ('ready','running') AND retry_at<=? LIMIT 1",(time.time(),)).fetchone()
         if pipeline is not None:
             if prep:pipeline.stages['prepare'].submit('custom-prepare',self.spawn,'prepare',True,stop)
             if ready:pipeline.stages['gpu'].submit('custom-gpu',self.spawn,'gpu',True,stop)
@@ -626,7 +626,18 @@ class Custom:
                 done=len(committed)
                 self.update(key,done=done,status='completed' if done==row['n'] else 'cancelled' if cancel else 'ready',
                     message='已完成' if done==row['n'] else '已停止，生成结果保留' if cancel else '已让出 GPU，等待下一次调度')
-                try: self.results(key,0,{'username':row['owner'],'role':'admin'})
+                try:
+                    if committed:
+                        from g2h.farm_index import short_id
+                        from review_access import claim_owners
+                        catalog_path=(self.root/'prompts.sqlite3').resolve()
+                        if catalog_path.is_file():
+                            with closing(sqlite3.connect(catalog_path.as_uri()+'?mode=ro',uri=True,timeout=5)) as cat:
+                                item_id=farm.text_id(row['prompt'],row['duration'],self.generation(row))
+                                nums=cat.execute('SELECT number FROM motion_links WHERE topic=? AND text_id=? AND seed>=? AND seed<?',
+                                    ('custom',item_id,row['seed'],row['seed']+row['n'])).fetchall()
+                            ids=[short_id(r[0]) for r in nums]
+                            if ids:claim_owners(self.root,ids,row['owner'],key,'custom')
                 except Exception: print('Custom owner pairing skipped:',key,flush=True)
             except resource_quota.QuotaExceeded as exc:
                 self.update(key,status='ready',retry_at=time.time()+60,message=str(exc)[:200])

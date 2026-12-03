@@ -8,11 +8,13 @@ import ipaddress
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import sqlite3
 import ssl
 import sys
@@ -39,6 +41,7 @@ DOWNLOAD_PATTERNS = (
     re.compile(r'/api/harness/personal-assets/snapshots/[0-9a-f]{32}/download'),
     re.compile(r'/api/harness/motions/[A-Za-z0-9_-]{1,96}/download'),
     re.compile(r'/api/harness/robot-edits/[a-f0-9]{32}/download'),
+    re.compile(r'/desktop/releases/[A-Za-z0-9_.-]{1,180}'),
 )
 
 
@@ -175,7 +178,7 @@ class Store:
     def catalog(self):
         path=(self.root/'prompts.sqlite3').resolve()
         if not path.is_file():
-            db=sqlite3.connect(':memory:')
+            db=sqlite3.connect('file::memory:',uri=True)
             db.execute('CREATE TABLE prompts(id TEXT PRIMARY KEY, topic TEXT, item TEXT)')
             from g2h.farm_index import initialize
             initialize(db)
@@ -391,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self.server,'secure',False):
             self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
 
-    def send(self,status,data,content_type='application/json; charset=utf-8',cookie=None,attachment=None,content_sha256=None):
+    def send(self,status,data,content_type='application/json; charset=utf-8',cookie=None,attachment=None,content_sha256=None,headers=None):
         raw=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if not isinstance(data,bytes) else data
         self.send_response(status)
         self.send_header('Content-Type',content_type)
@@ -403,6 +406,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Disposition','attachment; filename="'+attachment+'"')
         if cookie is not None:
             self.send_header('Set-Cookie',cookie)
+        if headers:
+            for k,v in headers.items():
+                self.send_header(str(k),str(v))
         self._send_security_headers()
         try:
             self.end_headers()
@@ -418,7 +424,16 @@ class Handler(BaseHTTPRequestHandler):
         # bodies cannot hold a worker indefinitely by sending occasional bytes.
         self._request_reader.set_deadline(max(self.read_timeout, size / self.body_min_rate))
         try:
-            value=json.loads(self.rfile.read(size))
+            def _reject_constant(token):
+                raise ValueError(f'无效 JSON 数值：{token}')
+
+            def _finite_float(token):
+                val = float(token)
+                if not math.isfinite(val):
+                    raise ValueError('JSON 数值超出范围')
+                return val
+
+            value = json.loads(self.rfile.read(size), parse_constant=_reject_constant, parse_float=_finite_float)
         finally:
             self._request_reader.set_deadline(None)
         if not isinstance(value,dict): raise ValueError('请求格式不正确')
@@ -762,6 +777,13 @@ class Handler(BaseHTTPRequestHandler):
                     if write:
                         value=self.body();mid=value.get('motion_id')
                         asset_meta=require_motion_access(self.server.store,mid,user)
+                        if isinstance(mid,str) and mid.startswith('mimp'):
+                            class ImportStore:
+                                root=self.server.store.root
+                                @staticmethod
+                                def detail(_identifier):
+                                    return {'location':{'uploaded':True,'sha256':asset_meta['sha256']}}
+                            return self.send(202,queue.submit(value,user,ImportStore()))
                         if isinstance(mid,str) and mid.startswith('ma_'):
                             class AssetStore:
                                 root=self.server.store.root
@@ -878,11 +900,19 @@ class Handler(BaseHTTPRequestHandler):
         except Removed as exc:self.send(404,{'error':str(exc)})
         except PermissionError as exc:
             if exc.errno is not None:
-                self.send(503,{'error':'读取或保存失败，请重试；持续失败时检查服务器日志和磁盘。'})
+                self.send(503,{'error':'读取或保存失败，请重试；持续失败时检查服务器日志和磁盘。','reason':'filesystem_permission_error'})
+            elif hasattr(exc,'retry_after') and hasattr(exc,'limit'):
+                retry_after=max(1,int(exc.retry_after))
+                hdrs={'Retry-After':str(retry_after),'X-RateLimit-Limit':str(exc.limit),'X-RateLimit-Remaining':str(getattr(exc,'remaining',0))}
+                if getattr(exc,'reset_at',None) is not None:
+                    hdrs['X-RateLimit-Reset']=str(exc.reset_at)
+                self.send(429,{'error':str(exc),'code':'rate_limit_exceeded','reason':str(exc),'retry_after_seconds':retry_after,'limit':exc.limit,'reset_at':getattr(exc,'reset_at',None)},headers=hdrs)
             elif type(exc).__name__=='QuotaExceeded' or any(token in str(exc) for token in ('频繁','繁忙','队列已满','每分钟最多')):
-                self.send(429,{'error':str(exc)})
+                msg=str(exc)
+                retry_after=int(getattr(exc,'retry_after',0) or (600 if '10 分钟' in msg else (60 if type(exc).__name__=='QuotaExceeded' else 10)))
+                self.send(429,{'error':msg,'code':'throttled','reason':msg,'retry_after_seconds':retry_after},headers={'Retry-After':str(retry_after)})
             else:
-                self.send(403,{'error':str(exc)})
+                self.send(403,{'error':str(exc),'reason':str(exc)})
         except CalibrationConflict as exc:self.send(409,{'error':str(exc),'current':getattr(exc,'current',None)})
         except Conflict as exc: self.send(409,{'error':str(exc)})
         except (ValueError,KeyError,TypeError) as exc:
@@ -901,12 +931,20 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads=True
     def __init__(self,*args,**kwargs):
-        self.slots=threading.BoundedSemaphore(8)
+        server_address=args[0] if args else kwargs.get('server_address')
+        if server_address and isinstance(server_address[0],str):
+            try:
+                if ipaddress.ip_address(server_address[0]).version==6:
+                    self.address_family=socket.AF_INET6
+            except ValueError:
+                pass
+        self.slots=threading.BoundedSemaphore(32)
         self.secure=False
         self.origins=set()
         super().__init__(*args,**kwargs)
         host,port=self.server_address[0],self.server_address[1]
-        self.origins={'http://%s:%s'%(host,port),'http://127.0.0.1:%s'%port}
+        host_fmt=f'[{host}]' if ':' in str(host) else str(host)
+        self.origins={f'http://{host_fmt}:{port}',f'http://127.0.0.1:{port}'}
 
     def download_listener(self,port):
         downloads = Server(('127.0.0.1',port),self.RequestHandlerClass)

@@ -251,6 +251,48 @@ class Retarget:
         self._enrich_jobs([result])
         return result
 
+    def get_many(self,keys,user):
+        if not isinstance(keys,list) or not 1<=len(keys)<=200:
+            raise ValueError('ids 须为 1–200 个作业 ID')
+        ordered=[];seen=set()
+        for key in keys:
+            if not isinstance(key,str) or not re.fullmatch('[a-f0-9]{32}',key):
+                raise ValueError('无效作业 ID: '+str(key))
+            if key not in seen:
+                seen.add(key);ordered.append(key)
+        placeholders=','.join('?' for _ in ordered)
+        with closing(self.db()) as db:
+            if user.get('role')=='admin':
+                rows=[dict(r) for r in db.execute(f'SELECT * FROM jobs WHERE id IN ({placeholders})',ordered).fetchall()]
+            else:
+                rows=[dict(r) for r in db.execute(f'SELECT * FROM jobs WHERE owner=? AND id IN ({placeholders})',(user['username'],*ordered)).fetchall()]
+        self._enrich_jobs(rows)
+        by_id={r['id']:r for r in rows}
+        items=[by_id[k] for k in ordered if k in by_id]
+        missing=[k for k in ordered if k not in by_id]
+        summary={
+            'total':len(ordered),
+            'found':len(items),
+            'missing':len(missing),
+            'queued':sum(r['status']=='queued' for r in items),
+            'running':sum(r['status'] in ('running','stopping') for r in items),
+            'done':sum(r['status']=='done' for r in items),
+            'failed':sum(r['status']=='failed' for r in items),
+            'cancelled':sum(r['status']=='cancelled' for r in items),
+            'export_verified':sum(bool(r.get('export_verified')) for r in items),
+        }
+        return {'items':items,'missing':missing,'summary':summary}
+
+    def _notify_terminal(self,key,*,block=False):
+        try:
+            with closing(self.db()) as db:row=db.execute('SELECT * FROM jobs WHERE id=?',(key,)).fetchone()
+            if row is None or row['status'] not in ('done','failed','cancelled'):return
+            result=dict(row);self._enrich_jobs([result])
+            from gadget_events import notify_retarget_terminal
+            notify_retarget_terminal(self.root,result,block=block)
+        except Exception:
+            pass
+
     def submit(self,value,user,store,handoff_from=None,*,reuse_prior_parameters=False):
         active_account(self.root,user['username'])
         key=value.get('id');mid=value.get('motion_id');robot=value.get('robot',ROBOT)
@@ -293,6 +335,7 @@ class Retarget:
                 db.execute('INSERT INTO jobs(id,owner,motion_id,robot,status,created,updated,done,total,message,execution,cache_key,reused_from,requested_execution) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                            (key,user['username'],mid,robot,'done',now,now,cached['done'],cached['total'],'已复用已有重定向结果，无需重新计算',cached['execution'],cached['cache_key'],cached['source'],execution))
                 db.commit()
+                self._notify_terminal(key)
                 return self.get(key,user)
             if handoff_from is not None:
                 parent=db.execute('SELECT owner,status,cancel FROM jobs WHERE id=?',(handoff_from,)).fetchone()
@@ -311,6 +354,8 @@ class Retarget:
             if handoff_from is not None:
                 db.execute("UPDATE jobs SET status='failed',message=?,updated=? WHERE id=?",('方向语义不符；已转入纠正作业 '+key,now,handoff_from))
             db.commit()
+        if handoff_from is not None:
+            self._notify_terminal(handoff_from)
         return self.get(key,user)
 
     def status(self,user,query=None):
@@ -357,14 +402,17 @@ class Retarget:
     def cancel(self,key,user):
         row=self.get(key,user)
         with closing(self.db()) as db:
-            db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'stopping' END,"
+            cur=db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'stopping' END,"
                        "updated=?,message=CASE WHEN status='queued' THEN '已取消' ELSE '取消请求已接收' END,"
                        "retry_at=0 WHERE id=? AND status IN ('queued','running','stopping')",(time.time(),key));db.commit()
+            changed=cur.rowcount>0
         cancelled = self.get(key,user)
         if cancelled['cancel']:
             from semantic_retarget import cancel_recovery
             cancel_recovery(self, row)
-            return self.get(key,user)
+            cancelled = self.get(key,user)
+        if changed and row['status']=='queued' and cancelled['status']=='cancelled':
+            self._notify_terminal(key)
         return cancelled
 
     def result(self,key,user,name,require_dynamic=False):
@@ -509,18 +557,27 @@ class Retarget:
     def claim(self,slot,custom_only=False):
         """Caller holds this slot's inherited lock, including in its solver child."""
         if type(slot) is not int or not 0<=slot<SLOT_LIMIT:raise ValueError('Unsupported worker slot')
+        recovered_cancelled=[]
         with closing(self.db()) as db:
             db.execute('BEGIN IMMEDIATE')
             # Recover only this slot; pre-migration NULL belongs to legacy slot 0.
+            recovered_cancelled=[r[0] for r in db.execute(
+                "SELECT id FROM jobs WHERE cancel=1 AND status IN ('running','stopping') "
+                "AND (worker_slot=? OR (worker_slot IS NULL AND ?=0)) "
+                "AND (?=0 OR substr(robot,1,6)='robot_')",(slot,slot,int(custom_only))).fetchall()]
             db.execute("UPDATE jobs SET status=CASE WHEN cancel=1 THEN 'cancelled' ELSE 'queued' END,"
                        "message=CASE WHEN cancel=1 THEN '已取消' ELSE message END "
                        "WHERE status IN ('running','stopping') AND (worker_slot=? OR (worker_slot IS NULL AND ?=0)) "
                        "AND (?=0 OR substr(robot,1,6)='robot_')",(slot,slot,int(custom_only)))
             row=db.execute("SELECT j.* FROM jobs j LEFT JOIN turns t ON j.owner=t.owner WHERE j.status='queued' AND j.cancel=0 AND j.retry_at<=? AND (?=0 OR substr(j.robot,1,6)='robot_') ORDER BY COALESCE(t.served,0),j.created LIMIT 1",(time.time(),int(custom_only))).fetchone()
-            if row is None:db.commit();return
+            if row is None:
+                db.commit()
+                for cid in recovered_cancelled:self._notify_terminal(cid)
+                return
             active_account(self.root,row['owner'])
             db.execute("UPDATE jobs SET status='running',worker_slot=?,done=0,message='准备原始动作',updated=? WHERE id=?",(slot,time.time(),row['id']))
             db.execute('INSERT OR REPLACE INTO turns VALUES(?,?)',(row['owner'],time.time()));db.commit()
+        for cid in recovered_cancelled:self._notify_terminal(cid)
         return row
 
     def _asset_detail(self, row):
@@ -530,7 +587,7 @@ class Retarget:
         meta = MotionAssets(self.root).get(row['owner'], row['motion_id'])
         return {'location': {'sha256': meta['sha256']}}
 
-    def work(self,slot=0,custom_only=False):
+    def work(self,slot=0,custom_only=False,notify_block=False):
         os.nice(10)
         self.revoke_inactive()
         row=self.claim(slot,custom_only)
@@ -655,8 +712,11 @@ class Retarget:
             message=str(exc)[:240]
             self.update(key,status='cancelled',message=message)
             confirmed_cancellation=message
-        except sqlite3.OperationalError:
-            self.update(key,status='queued',retry_at=time.time()+60,message='账户或配额数据库暂时不可用，保留作业，稍后重试')
+        except sqlite3.OperationalError as exc:
+            if any(token in str(exc).lower() for token in ('locked', 'busy')):
+                self.update(key,status='queued',retry_at=time.time()+60,message='账户或配额数据库暂时不可用，保留作业，稍后重试')
+            else:
+                self.update(key,status='failed',message='重定向数据库读取失败，请检查源动作或服务状态')
         except Exception as exc:
             cleaned=re.sub(r'^(?:Traceback.*\|)?(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):\s*)+','',str(exc).strip()).strip()
             self.update(key,status='failed',message=(cleaned or '重定向执行异常')[:240] if isinstance(exc,(ValueError,RuntimeError)) else '重定向执行异常，请检查日志')
@@ -702,6 +762,8 @@ class Retarget:
                     print(f'Retarget capacity settlement unavailable for {key}: {exc}',flush=True)
                 finally:
                     resource_quota.settle(self.root,reservation,actual)
+            if final and final['status'] in ('done','failed','cancelled'):
+                self._notify_terminal(key,block=notify_block)
 
     def revoke_inactive(self):
         with closing(self.db()) as db:
@@ -713,4 +775,4 @@ class Retarget:
 if __name__=='__main__':
     # FD inherited from the web process and held until this worker exits.
     lock_fd=int(sys.argv[2]);fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    Retarget(sys.argv[1]).work(int(sys.argv[3]) if len(sys.argv)>3 else 0,custom_only=len(sys.argv)>4 and sys.argv[4]=='1')
+    Retarget(sys.argv[1]).work(int(sys.argv[3]) if len(sys.argv)>3 else 0,custom_only=len(sys.argv)>4 and sys.argv[4]=='1',notify_block=True)

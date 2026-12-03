@@ -44,17 +44,20 @@ def status(root):
 def databases(root):
     # Bounded directory levels, never a filesystem-wide scan.
     root=Path(root).resolve()
-    paths=set()
-    def add(path):
+    core=set()
+    batches=set()
+    def add(path, bucket, limit, label):
         if path.is_symlink():raise ValueError('Backup refuses symlink databases')
         if not path.is_file():return
         if not path.resolve().is_relative_to(root):raise ValueError('Backup refuses symlink databases')
-        paths.add(path)
-        if len(paths)>100:raise ValueError('Database inventory exceeds 100 files')
-    for relative in FIXED:add(root/relative)
-    for pattern in ('topics/*/index.sqlite3','review/*.sqlite3','review/*/*.sqlite3','review/gadget/imports/index.sqlite3','harness_assets/assets.sqlite3','review/retarget/batches/*/batch.sqlite3'):
-        for path in root.glob(pattern):add(path)
-    return sorted(paths)
+        bucket.add(path)
+        if len(bucket)>limit:raise ValueError(f'{label} inventory exceeds {limit} files')
+    for relative in FIXED:add(root/relative, core, 100, 'Database')
+    for pattern in ('topics/*/index.sqlite3','review/*.sqlite3','review/*/*.sqlite3','review/gadget/imports/index.sqlite3','harness_assets/assets.sqlite3'):
+        for path in root.glob(pattern):add(path, core, 100, 'Database')
+    for path in root.glob('review/retarget/batches/*/batch.sqlite3'):
+        add(path, batches, 1000, 'Retarget batch database')
+    return sorted(core | batches)
 
 def sqlite_snapshot(source,destination,progress=None):
     with closing(sqlite3.connect(Path(source).resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db,closing(sqlite3.connect(destination)) as out:
@@ -97,7 +100,8 @@ def _backup(root):
     restore_drill(target/key,target/(key+'.drill'))
     report['restore_verified']=True;(target/key/'manifest.json').write_text(json.dumps(report,indent=2))
     compact_databases(target/key,report)
-    tmp=target/'latest.tmp';tmp.write_text(json.dumps(report));os.replace(tmp,target/'latest.json')
+    from review_payload_backup import atomic_json
+    atomic_json(target/'latest.json',report)
     older=[]
     for f in target.glob('db-*'):
         if f.is_symlink() or f.name.endswith(('.drill','.partial')) or not f.is_dir():continue

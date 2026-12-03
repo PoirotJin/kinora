@@ -36,8 +36,8 @@ def validate_password(password):
 
 
 def validate_username(username):
-    if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', username):
-        raise ValueError('用户名应为 1–40 位字母、数字、点、下划线或短横线')
+    if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', username) or username in ('.', '..') or '..' in username or username.startswith('.') or username.endswith('.'):
+        raise ValueError('用户名应为 1–40 位字母、数字、点、下划线或短横线，且不能以点开头或结尾')
     return username
 
 
@@ -58,6 +58,7 @@ class Auth:
         os.chmod(self.path, 0o600)
         with closing(self.connect()) as db:
             db.executescript('''
+                PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt TEXT NOT NULL,
                     digest TEXT NOT NULL, must_change INTEGER NOT NULL DEFAULT 1);
                 CREATE TABLE IF NOT EXISTS account_emails(username TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE);
@@ -117,15 +118,22 @@ class Auth:
 
     def throttle(self, peer, username):
         now = time.time()
+        buckets = [('ip:' + peer, 20), ('user:' + username, 12)]
+        for prefix in ('application:', 'application-status:', 'email:', 'token:'):
+            if peer.startswith(prefix):
+                raw_peer = peer[len(prefix):]
+                if raw_peer:
+                    buckets.append(('ip_auth:' + raw_peer, 25))
+                break
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM attempts WHERE started<?', (now - 600,))
             # All attempts are counted, including unknown accounts and successful logins.
-            for bucket, limit in [('ip:' + peer, 20), ('user:' + username, 12)]:
+            for bucket, limit in buckets:
                 row = db.execute('SELECT count FROM attempts WHERE bucket=?', (bucket,)).fetchone()
                 if row and row[0] >= limit:
                     raise PermissionError('登录尝试过于频繁，请 10 分钟后重试')
-            for bucket in ['ip:' + peer, 'user:' + username]:
+            for bucket, _ in buckets:
                 db.execute('INSERT INTO attempts VALUES(?,?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1', (bucket, now))
 
     def issue(self, db, username):
@@ -147,11 +155,19 @@ class Auth:
         except PermissionError:
             self.audit('login',username,username,peer,'throttled')
             raise
+        with closing(self.connect()) as db:
+            pre = db.execute('SELECT salt,digest FROM users WHERE username=?', (username,)).fetchone()
+        candidate_salt = pre[0] if pre else '00' * 16
+        digest = password_hash(password, candidate_salt)
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT salt,digest,must_change,role,disabled FROM users WHERE username=?', (username,)).fetchone()
-            digest = password_hash(password, row[0] if row else '00' * 16)
-            if not row or not hmac.compare_digest(digest, row[1]):
+            if not row:
+                self.audit('login',username,username,peer,'invalid_credentials',db=db)
+                return None
+            if row[0] != candidate_salt:
+                digest = password_hash(password, row[0])
+            if not hmac.compare_digest(digest, row[1]):
                 self.audit('login',username,username,peer,'invalid_credentials',db=db)
                 return None
             if row[4]:
@@ -179,6 +195,10 @@ class Auth:
 
     def kick(self, username, actor='system', peer=''):
         username=validate_username(username)
+        if username==PROTECTED and actor!='system':
+            raise ValueError('不能通过网页强制下线受保护的管理员账户')
+        if actor not in ('','system') and username==actor:
+            raise ValueError('不能对自己执行此操作')
         with closing(self.connect()) as db, db:
             db.execute('DELETE FROM sessions WHERE username=?', (username,))
             self.audit('session.revoke',actor,username,peer,db=db)
@@ -202,6 +222,10 @@ class Auth:
 
     def reset_password(self, username, actor='system', peer=''):
         username=validate_username(username)
+        if username==PROTECTED and actor!='system':
+            raise ValueError('不能通过网页重置受保护的管理员账户密码')
+        if actor not in ('','system') and username==actor:
+            raise ValueError('不能重置当前登录账户的密码，请使用修改密码功能')
         password=secrets.token_urlsafe(20)
         validate_password(password)
         salt=secrets.token_hex(16)
@@ -222,13 +246,29 @@ class Auth:
             raise ValueError('原密码格式不正确')
         if old_password == new_password:
             raise ValueError('新密码不能与原密码相同')
+        with closing(self.connect()) as db:
+            pre = db.execute('SELECT salt,digest,disabled FROM users WHERE username=?', (username,)).fetchone()
+        if not pre:
+            raise ValueError('原密码不正确')
+        if pre[2]:
+            raise AccountBlocked('该账户已停用，请联系管理员')
+        old_digest = password_hash(old_password, pre[0])
+        if not hmac.compare_digest(old_digest, pre[1]):
+            raise ValueError('原密码不正确')
+        new_salt = secrets.token_hex(16)
+        new_digest = password_hash(new_password, new_salt)
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT salt,digest FROM users WHERE username=?', (username,)).fetchone()
-            if not row or not hmac.compare_digest(password_hash(old_password, row[0]), row[1]):
+            row = db.execute('SELECT salt,digest,disabled FROM users WHERE username=?', (username,)).fetchone()
+            if not row:
                 raise ValueError('原密码不正确')
-            salt = secrets.token_hex(16)
-            db.execute('UPDATE users SET salt=?,digest=?,must_change=0 WHERE username=?', (salt, password_hash(new_password, salt), username))
+            if row[2]:
+                raise AccountBlocked('该账户已停用，请联系管理员')
+            if row[0] != pre[0]:
+                old_digest = password_hash(old_password, row[0])
+            if not hmac.compare_digest(old_digest, row[1]):
+                raise ValueError('原密码不正确')
+            db.execute('UPDATE users SET salt=?,digest=?,must_change=0 WHERE username=?', (new_salt, new_digest, username))
             db.execute('DELETE FROM sessions WHERE username=?', (username,))
             revoke_password_reset_tokens(db, username)
             self.audit('password.change',username,username,peer,db=db)

@@ -41,17 +41,17 @@ class Client:
         if (parsed.scheme!='https' and not loopback) or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:raise ValueError('Set MOTIONFARM_URL to an HTTPS server URL (or loopback http://127.0.0.1 / http://localhost)')
         self.key=os.environ.get('MOTIONFARM_API_KEY','')
         if not self.key and os.environ.get('MOTIONFARM_API_KEY_FILE'):
-            self.key=Path(os.environ['MOTIONFARM_API_KEY_FILE']).expanduser().read_text().strip()
+            self.key=Path(os.environ['MOTIONFARM_API_KEY_FILE']).expanduser().read_text(encoding='utf-8').strip()
         if not self.key:raise ValueError('Set MOTIONFARM_API_KEY; do not put secrets in prompts or command arguments')
         context=ssl.create_default_context(cafile=os.environ.get('MOTIONFARM_CA_FILE') or None)
         self.opener=urllib.request.build_opener(NoRedirect(),urllib.request.HTTPSHandler(context=context))
-    def request(self,endpoint,value=None,binary=False,retry=True):
+    def request(self,endpoint,value=None,binary=False,retry=True,timeout=20):
         raw=json.dumps(value).encode() if value is not None else None
         request=urllib.request.Request(self.url+'/api/gadget/v1/'+endpoint,data=raw,headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json'})
         attempts=3 if retry else 1
         for attempt in range(attempts):
             try:
-                with self.opener.open(request,timeout=20) as response:
+                with self.opener.open(request,timeout=timeout) as response:
                     data=response.read(32*1024*1024+1)
                     if len(data)>32*1024*1024:raise ValueError('Response exceeds size limit')
                     if binary:
@@ -59,7 +59,21 @@ class Client:
                     return data if binary else json.loads(data)
             except urllib.error.HTTPError as exc:
                 detail=exc.read(2048).decode(errors='replace')
-                if exc.code in (429,502,503,504) and attempt<attempts-1:time.sleep(min(5*2**attempt,60));continue
+                if exc.code in (429,502,503,504) and attempt<attempts-1:
+                    wait_s=None
+                    if exc.code==429:
+                        hdr=exc.headers.get('Retry-After') if exc.headers else None
+                        if hdr and hdr.strip().isdigit():
+                            wait_s=int(hdr.strip())
+                        else:
+                            try:
+                                parsed_err=json.loads(detail)
+                                if isinstance(parsed_err,dict) and isinstance(parsed_err.get('retry_after_seconds'),(int,float)):
+                                    wait_s=int(parsed_err['retry_after_seconds'])
+                            except Exception:
+                                pass
+                    time.sleep(min(wait_s if wait_s is not None and wait_s>0 else 5*2**attempt,60))
+                    continue
                 raise RuntimeError('HTTP '+str(exc.code)+': '+detail) from None
             except (urllib.error.URLError,TimeoutError,http.client.HTTPException,ConnectionError):
                 if attempt==attempts-1:raise
@@ -67,17 +81,59 @@ class Client:
     def wait(self,kind,key,timeout):
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
-            value=self.request(kind+'?id='+urllib.parse.quote(key))
+            value=self.request(kind+'?id='+urllib.parse.quote(key,safe=''))
             job=value.get('job',value);status=job['status']
             print(json.dumps({'id':key,'status':status,'done':job.get('done'),'message':job.get('message')},ensure_ascii=False),file=sys.stderr)
             if status in ('completed','done'):return value
             if status in ('failed','cancelled','rejected'):raise RuntimeError('Job '+key+' ended: '+str(job))
             time.sleep(10)
         raise TimeoutError('Job remains on server; rerun with the same state file to resume')
+    def retarget_batch(self,items,**defaults):
+        item_list=[dict(it) if isinstance(it,dict) else it for it in items]
+        payload={'items':item_list}
+        payload.update({k:v for k,v in defaults.items() if v is not None})
+        idempotent=not payload.get('webhook_url') and all(isinstance(it,dict) and isinstance(it.get('id'),str) and bool(it['id']) for it in item_list)
+        return self.request('retarget_batch',payload,retry=idempotent,timeout=60)
+    def retarget_batch_status(self,ids):
+        return self.request('retarget_batch_status',{'ids':list(ids)})
+    def create_webhook(self,url,events=None,job_ids=None,secret=None):
+        payload={'url':url}
+        if events is not None:payload['events']=list(events)
+        if job_ids is not None:payload['job_ids']=list(job_ids)
+        if secret is not None:payload['secret']=secret
+        return self.request('webhooks',payload,retry=False)
+    def list_webhooks(self):
+        return self.request('webhooks')
+    def revoke_webhook(self,webhook_id):
+        return self.request('webhooks_revoke',{'id':webhook_id})
+    def stream_events(self,ids=None,timeout=55,interval=0.5):
+        params={'timeout':str(timeout),'interval':str(interval)}
+        if ids:params['ids']=','.join(ids)
+        qs=urllib.parse.urlencode(params)
+        req=urllib.request.Request(self.url+'/api/gadget/v1/events?'+qs,headers={'Authorization':'Bearer '+self.key,'Accept':'text/event-stream'})
+        with self.opener.open(req,timeout=float(timeout)+15) as resp:
+            event_name=None;data_lines=[];event_id=None
+            for raw_line in resp:
+                line=raw_line.decode('utf-8','replace').rstrip('\r\n')
+                if not line:
+                    if data_lines:
+                        raw_data='\n'.join(data_lines)
+                        try:parsed=json.loads(raw_data)
+                        except ValueError:parsed=raw_data
+                        yield {'id':event_id,'event':event_name or 'message','data':parsed}
+                    event_name=None;data_lines=[];event_id=None
+                elif line.startswith(':'):
+                    continue
+                elif line.startswith('event:'):
+                    event_name=line[6:].strip()
+                elif line.startswith('id:'):
+                    event_id=line[3:].strip()
+                elif line.startswith('data:'):
+                    data_lines.append(line[5:].lstrip())
 
 def save_json(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    temporary=path.with_suffix(path.suffix+'.tmp');temporary.write_text(json.dumps(value,ensure_ascii=False,indent=2));os.replace(temporary,path)
+    temporary=path.with_suffix(path.suffix+'.tmp');temporary.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8');os.replace(temporary,path)
 
 
 def matching_download(path, data):
@@ -185,14 +241,14 @@ def run_manifest(client,manifest_path,output,timeout):
         if workflow=='generate' and execution.get('force_new'):raise ValueError('force_new applies only to retarget workflows')
         if workflow!='generate' and not item.get('robot',manifest.get('robot')):raise ValueError('Retarget workflows require an explicit robot')
         if workflow=='retarget':
-            if not isinstance(item.get('motion_id'),str):raise ValueError('Retarget item requires motion_id')
+            if not isinstance(item.get('motion_id'),str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}',item['motion_id']):raise ValueError('Retarget item requires a safe motion_id')
         else:
             if not isinstance(item.get('text'),str) or not 2<=len(item['text'])<=2000:raise ValueError('Each text must contain 2–2000 characters')
             if type(item.get('n',1)) is not int or not 1<=item.get('n',1)<=10000:raise ValueError('n must be an integer 1–10000')
             if type(item.get('duration',8)) is not int or not 1<=item.get('duration',8)<=120:raise ValueError('duration must be an integer 1–120')
             generation_payload('validation',item['text'],duration=item.get('duration',8),prompt_mode=item.get('prompt_mode',manifest.get('prompt_mode','exact_english')),original_description=item.get('original_description'),rewrite_agent=item.get('rewrite_agent',manifest.get('rewrite_agent')))
     out=Path(output);state_path=out/'workflow-state.json'
-    state=json.loads(state_path.read_text()) if state_path.exists() else {'manifest_sha256':digest,'run_id':uuid.uuid4().hex,'items':{},'retarget_id_scheme':'item-execution-v2'}
+    state=json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {'manifest_sha256':digest,'run_id':uuid.uuid4().hex,'items':{},'retarget_id_scheme':'item-execution-v2'}
     if state['manifest_sha256']!=digest:raise ValueError('Manifest changed; use a different output directory')
     recorded={}
     for item in items:
@@ -222,7 +278,13 @@ def run_manifest(client,manifest_path,output,timeout):
             if len(motions)!=item.get('n',1):raise RuntimeError('Generated count differs from manifest; inspect job before continuing')
         record.setdefault('motions',{})
         for motion in motions:
-            mid=motion['motion_id'];target=out/item['id']/mid
+            mid=motion.get('motion_id')
+            if not isinstance(mid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',mid):
+                raise ValueError('Unsafe motion ID from server: '+str(mid))
+            item_dir=(out/item['id']).resolve()
+            target=(item_dir/mid).resolve()
+            if not target.is_relative_to(item_dir) or target==item_dir:
+                raise ValueError('Motion output path escapes output directory')
             result=record['motions'].setdefault(mid,{})
             if workflow=='generate':result['source']=download(client,mid,target/'source.npz',kind='source')
             else:
@@ -237,15 +299,20 @@ def run_manifest(client,manifest_path,output,timeout):
                     reason = finished.get('export_reason') or 'Retarget result is not available for export'
                     raise RuntimeError(f'Retarget job {job}: {reason}')
                 result['retarget']=download(client,job,target/'reference.npz')
-            (target/'text.txt').write_text(motion['text']+'\n')
-            (target/'requested_text.txt').write_text(item.get('text',motion['text'])+'\n')
-            save_json(target/'quality.json',client.request(('report' if workflow=='generate' else 'retarget_report')+'?id='+urllib.parse.quote(mid if workflow=='generate' else job)))
+            target.mkdir(parents=True,exist_ok=True)
+            (target/'text.txt').write_text(motion['text']+'\n',encoding='utf-8')
+            (target/'requested_text.txt').write_text(item.get('text',motion['text'])+'\n',encoding='utf-8')
+            save_json(target/'quality.json',client.request(('report' if workflow=='generate' else 'retarget_report')+'?id='+urllib.parse.quote(mid if workflow=='generate' else job,safe='')))
             save_json(target/'metadata.json',dict(motion=motion,workflow=workflow,robot=robot,artifacts=result,job=record.get('job'),original_description=item.get('original_description'),rewrite_agent=item.get('rewrite_agent',manifest.get('rewrite_agent'))))
             save_json(state_path,state)
     state['completed']=True;save_json(state_path,state);return state
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            try: stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception: pass
     parser=argparse.ArgumentParser(description=__doc__);commands=parser.add_subparsers(dest='command',required=True)
     commands.add_parser('info')
     commands.add_parser('prompt-guide')

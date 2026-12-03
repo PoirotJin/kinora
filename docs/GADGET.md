@@ -1,8 +1,8 @@
-> 在 Kinora 桌面客户端登录后进入「Gadget 接入」，即可下载随服务器提供的 Gadget 接入包（1.0.4 服务端内含 Gadget **0.9.1**）、创建/撤销个人密钥和生成本机配置。普通用户无需登录管理员网页。
+> 在 Kinora 桌面客户端登录后进入「Gadget 接入」，即可下载随服务器提供的 Gadget 接入包（1.0.5 服务端内含 Gadget **0.9.2**）、创建/撤销个人密钥和生成本机配置。普通用户无需登录管理员网页。
 
 # Gadget 入门
 
-- **随 1.0.4 服务端提供的 Gadget（0.9.1）**：登录桌面客户端后从「Gadget 接入」下载 `gadget-kit.zip`，或使用服务端源码包 `kinora-server-1.0.4.zip` 中的 `gadget/` 目录。0.9.1 支持 Kimodo `1–120` 秒时长校验（旧 HY-Motion-1.0 为 `1–12` 秒）、22 个 MCP 工具（含 `motion_task_*`）以及与服务端一致的 `goal`/`message` 4000 字符上限。
+- **随 1.0.5 服务端提供的 Gadget（0.9.2）**：登录桌面客户端后从「Gadget 接入」下载 `gadget-kit.zip`，或使用服务端源码包 `kinora-server-1.0.5.zip` 中的 `gadget/` 目录。0.9.2 支持批量重定向（`retarget_batch` / `retarget_batch_status`）、SSE 事件流与 Webhook 回调、前导 T-pose 裁切、600 req/min 限流与 `Retry-After` 自动退避、Kimodo `1–120` 秒时长校验、22 个 MCP 工具以及与服务端一致的 `goal`/`message` 4000 字符上限。
 - **独立稳定包（0.15.2）**：[Gadget 0.15.2 下载](https://github.com/PoirotJin/kinora/releases/download/kinora-v0.5.1/kinora-gadget-0.15.2.zip)（面向 0.5.2 稳定服务端，协议兼容，不含 1–120 秒扩展）。
 
 Gadget 是 Python CLI 与 MCP 工具包，使用 Python 3.10+ 标准库。解压后得到 `motionfarm-gadget/`。完整工具说明、提示词指南和客户端配置模板都在包内。

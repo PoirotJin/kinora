@@ -36,7 +36,7 @@ TOOLS=[
 
 TOOLS.extend([
  tool('motion_task_capabilities','Read available task tools and model backends, including Kimodo and legacy generators.'),
- tool('list_motion_tasks','List your durable tasks before submitting new work after reconnecting.',dict(limit=prop('integer',minimum=1,maximum=100))),
+ tool('list_motion_tasks','List your durable tasks before submitting new work after reconnecting.',dict(limit=prop('integer',minimum=1,maximum=100),after=prop(maxLength=100))),
  tool('get_motion_task','Read owned task, operations, candidates and evidence. Unknown checks are not passed.',dict(task_id=prop()),['task_id']),
  tool('create_motion_task','Create a durable goal using your current local agent. Preserve request_id on retries. Selection is a half-open frame range; a task is not an accepted asset.',
       dict(request_id=prop(minLength=8,maxLength=80),goal=prop(minLength=1,maxLength=4000),
@@ -51,13 +51,16 @@ TOOLS.extend([
  tool('import_motion_patch','Upload a user-selected numeric NPZ segment (at most 4 MiB) and splice it into the task selection. Preserve request_id on retries; creates a review candidate and never overwrites the source.',
       dict(task_id=prop(),request_id=prop(minLength=8,maxLength=80),file=prop()),['task_id','request_id','file'],False)
 ])
+for _tool in TOOLS:
+    if _tool['name']=='feedback_motion_task':
+        _tool['annotations']['idempotentHint']=False
 
 
 def validate(schema, arguments):
     import re
     if not isinstance(arguments,dict):raise ValueError('arguments must be an object')
     if set(arguments)-set(schema['properties']):raise ValueError('Unknown argument')
-    if any(k not in arguments for k in schema['required']):raise ValueError('Missing required argument')
+    if any(k not in arguments for k in schema.get('required', ())):raise ValueError('Missing required argument')
     for key,value in arguments.items():
         spec=schema['properties'][key]
         if spec['type']=='object':
@@ -119,11 +122,11 @@ def invoke(name, a, client=None):
     if name=='search_motions':return client.request('search?'+urllib.parse.urlencode(dict(**{k:a[k] for k in ('author','robot','duration_min','duration_max','quality','collection') if k in a},tag_group=a.get('tag_group',''),tag=a.get('tag',''),tagged_by=a.get('tagged_by',''),q=a.get('query',''),topic=a.get('topic',''),status=a.get('status',''),after=a.get('after',0),limit=a.get('limit',20))))
     if name=='list_tags':return client.request('tags?'+urllib.parse.urlencode(a))
     if name=='quality_report':
-        result=client.request(('report' if a['kind']=='source' else 'retarget_report')+'?id='+quote(a['id']))
+        result=client.request(('report' if a['kind']=='source' else 'retarget_report')+'?id='+quote(a['id'],safe=''))
         Journal(client).ensure_account().update(a['kind'],a['id'],quality_report_fetched=True,quality_state='unverified; inspect returned checks, unknown is not passed')
         return result
     if name=='get_motion':
-        result=client.request('motion?id='+quote(a['motion_id']))
+        result=client.request('motion?id='+quote(a['motion_id'],safe=''))
         if a['motion_id'].startswith('mimp'):
             status = result.get('source_status','unverified')
             Journal(client).ensure_account().update('source',a['motion_id'][4:],server_motion_id=a['motion_id'],
@@ -167,8 +170,14 @@ def invoke(name, a, client=None):
 
 
 def serve(input_stream=sys.stdin, output_stream=sys.stdout):
+    for stream in (input_stream, output_stream):
+        if stream in (sys.stdin, sys.stdout) and hasattr(stream, 'reconfigure'):
+            try: stream.reconfigure(encoding='utf-8')
+            except Exception: pass
+    out_enc = (getattr(output_stream, 'encoding', None) or 'utf-8').lower()
+    use_ascii = 'utf' not in out_enc
     initialized=False;ready=False
-    def send(value):output_stream.write(json.dumps(value,ensure_ascii=False)+'\n');output_stream.flush()
+    def send(value):output_stream.write(json.dumps(value,ensure_ascii=use_ascii)+'\n');output_stream.flush()
     for line in input_stream:
         rid=None
         try:
@@ -185,7 +194,7 @@ def serve(input_stream=sys.stdin, output_stream=sys.stdout):
                 versions=('2025-11-25','2025-06-18','2025-03-26','2024-11-05')
                 version=params.get('protocolVersion');version=version if version in versions else versions[0]
                 initialized=True
-                result=dict(protocolVersion=version,capabilities={'tools':{'listChanged':False}},serverInfo=dict(name='motionfarm-gadget',version='0.9.1'),instructions=RECOVERY_INSTRUCTION+'\n\n'+LOCAL_REWRITE_INSTRUCTION+' Use your local agent/model. Tools are independent: search, generate, retarget. Never retarget unless requested. Default retargeting reuses an old successful version with its original parameters; for an explicitly requested new parameter version set force_new=true and preserve old results. Keep stable job IDs for retries and poll every 10 seconds or slower.\n\n'+prompt_guidance()['guide'])
+                result=dict(protocolVersion=version,capabilities={'tools':{'listChanged':False}},serverInfo=dict(name='motionfarm-gadget',version='0.9.2'),instructions=RECOVERY_INSTRUCTION+'\n\n'+LOCAL_REWRITE_INSTRUCTION+' Use your local agent/model. Tools are independent: search, generate, retarget. Never retarget unless requested. Default retargeting reuses an old successful version with its original parameters; for an explicitly requested new parameter version set force_new=true and preserve old results. Keep stable job IDs for retries and poll every 10 seconds or slower.\n\n'+prompt_guidance()['guide'])
             elif method=='ping':result={}
             elif not ready:raise ValueError('Initialize MCP before calling tools')
             elif method=='tools/list':result={'tools':TOOLS}

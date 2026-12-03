@@ -222,13 +222,10 @@ def _solve_interaction_pair(kind, frames, start_a, heading_a0, start_b, heading_
     default_end = min(frames - 1, round(0.78 * (frames - 1)) + 1)
     s_frame = interaction.get('start_frame')
     e_frame = interaction.get('end_frame')
-    if isinstance(s_frame, bool) or isinstance(e_frame, bool):
+    if (s_frame is not None and type(s_frame) is not int) or (e_frame is not None and type(e_frame) is not int):
         raise ValueError('无效交互时间窗')
-    try:
-        s_frame = default_start if s_frame is None else int(s_frame)
-        e_frame = default_end if e_frame is None else int(e_frame)
-    except (TypeError, ValueError) as exc:
-        raise ValueError('无效交互时间窗') from exc
+    s_frame = default_start if s_frame is None else s_frame
+    e_frame = default_end if e_frame is None else e_frame
     if not 0 <= s_frame < e_frame <= frames:
         raise ValueError('无效交互时间窗')
 
@@ -313,7 +310,9 @@ def _solve_interaction_pair(kind, frames, start_a, heading_a0, start_b, heading_
         low_start = center_y < 0.70
 
         def displacement(frame):
-            u = float(np.clip((frame - t_lo) / max(1, t_hi - t_lo), 0.0, 1.0))
+            if t_hi <= t_lo:
+                return np.zeros(3)
+            u = float(np.clip((frame - t_lo) / (t_hi - t_lo), 0.0, 1.0))
             if low_start:
                 u_y = float(np.clip(u / 0.30, 0.0, 1.0))
                 dy = lift_m * (3.0 * u_y * u_y - 2.0 * u_y * u_y * u_y)
@@ -326,7 +325,9 @@ def _solve_interaction_pair(kind, frames, start_a, heading_a0, start_b, heading_
         center = np.array([float(mid_xz[0]), 1.16, float(mid_xz[1])])
 
         def displacement(frame):
-            u = float(np.clip((frame - t_lo) / max(1, t_hi - t_lo), 0.0, 1.0))
+            if t_hi <= t_lo:
+                return np.zeros(3)
+            u = float(np.clip((frame - t_lo) / (t_hi - t_lo), 0.0, 1.0))
             return np.array([0.0, 0.045 * np.sin(4.0 * np.pi * u), 0.0])
 
     track_frames = sorted({0, *times, frames - 1})
@@ -560,7 +561,7 @@ def build_multi_plans(payload):
                 raise ValueError('角色场景配置必须为对象')
             scene = copy.deepcopy(actor['scene'])
             if payload_objects and not scene.get('carry_grip'):
-                if scene.get('objects') is not None and (
+                if 'objects' in scene and (
                     not isinstance(scene['objects'], list) or not all(isinstance(o, dict) and 'id' in o for o in scene['objects'])
                 ):
                     raise ValueError('场景物体列表无效')

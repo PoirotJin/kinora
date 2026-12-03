@@ -11,7 +11,7 @@ import threading
 
 PROJECT = Path(__file__).resolve().parents[1]
 FILES = ('result.npz', 'preview.json', 'quality.json')
-ADAPTERS = ('retarget_engine.py', 'fast_retarget_engine.py', 'retarget_pose.py', 'retarget_parameters.py',
+ADAPTERS = ('retarget_engine.py', 'fast_retarget_engine.py', 'retarget_preprocess.py', 'retarget_pose.py', 'retarget_parameters.py',
             'retarget_limits.py', 'robot_dynamics.py','robot_diagnostics.py','retarget_quality.py', 'retarget_clearance.py', 'retarget_dispatch.py')
 _models = {}
 _accel_probes = {}

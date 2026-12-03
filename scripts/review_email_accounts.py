@@ -125,16 +125,23 @@ class EmailAccounts:
     def consume(self, token, purpose, peer, new_password=None):
         if purpose not in ('register', 'reset') or not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
             raise ValueError('链接无效或已过期，请重新申请')
-        self.auth.throttle('token:' + peer, hashlib.sha256(token.encode()).hexdigest())
+        token_digest = hashlib.sha256(token.encode()).hexdigest()
+        self.auth.throttle('token:' + peer, token_digest)
         if purpose == 'reset':
             validate_password(new_password)
+            with closing(self.auth.connect()) as db:
+                exists = db.execute('''SELECT 1 FROM email_tokens
+                    WHERE digest=? AND purpose='reset' AND expires>?''',
+                    (token_digest, time.time())).fetchone()
+            if not exists:
+                raise ValueError('链接无效或已过期，请重新申请')
             salt = secrets.token_hex(16)
             digest = password_hash(new_password, salt)
         with closing(self.auth.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT email,username,salt,password_digest FROM email_tokens
                 WHERE digest=? AND purpose=? AND expires>?''',
-                (hashlib.sha256(token.encode()).hexdigest(), purpose, time.time())).fetchone()
+                (token_digest, purpose, time.time())).fetchone()
             if not row:
                 raise ValueError('链接无效或已过期，请重新申请')
             email, username, saved_salt, saved_digest = row

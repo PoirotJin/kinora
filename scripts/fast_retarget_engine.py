@@ -90,6 +90,15 @@ def run(root, key, mid, frame_limit=None, robot='unitree_g1_23dof'):
         raise ValueError('原生 G1 轨迹需要匹配的 29 自由度 G1 自定义机器人配置')
 
     motion = record['motion']
+    from retarget_preprocess import trim_leading_tpose
+    motion, preprocess_info = trim_leading_tpose(motion)
+    if preprocess_info.get('trimmed'):
+        print(
+            f"Preprocess: trimmed leading T-pose frame 0 ({preprocess_info['reason']}, "
+            f"f0->f1 root_step={preprocess_info['f0_f1_root_step_m']:.4f}m, "
+            f"frames {preprocess_info['original_frames']}->{preprocess_info['new_frames']})",
+            flush=True,
+        )
     if 'scene_spec_json' in motion:
         if no_fallback:
             raise ValueError('快速求解器不支持带场景接触约束的动作')

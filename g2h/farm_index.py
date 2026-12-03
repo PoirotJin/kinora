@@ -119,12 +119,23 @@ def motion_info(root, row):
             if isinstance(variant,dict):result['production_variant']=variant
         if record:
             shard, offset, size, digest = record
-            result['location'] = dict(file=str(path.parent / ('motions_%06d.pkl' % shard)),
+            raw_path = path.parent / ('motions_%06d.pkl' % shard)
+            result['location'] = dict(file=str(raw_path),
                                       offset=offset, bytes=size, sha256=digest,shard=shard)
-            if archive_path(path.parent,shard).exists():
-                result['storage_tier']='cold'
-                result['location'].update(file=str(archive_path(path.parent,shard)),member='motions/'+task+'.pkl')
-            else: result['storage_tier']='hot'
+            is_cold = False
+            try:
+                is_cold = db.execute('SELECT 1 FROM cold_shards WHERE number=?', (shard,)).fetchone() is not None
+            except sqlite3.OperationalError:
+                is_cold = False
+            if is_cold or not raw_path.exists():
+                cold_file = archive_path(path.parent, shard)
+                if cold_file.exists():
+                    result['storage_tier']='cold'
+                    result['location'].update(file=str(cold_file),member='motions/'+task+'.pkl')
+                else:
+                    result['storage_tier']='hot'
+            else:
+                result['storage_tier']='hot'
     finally:
         db.close()
     return result

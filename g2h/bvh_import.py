@@ -15,7 +15,7 @@ CHANNELS = {axis + kind for axis in 'XYZ' for kind in ('position', 'rotation')}
 
 def read(raw):
     try:
-        header, motion = re.split(r'(?im)^\s*MOTION\s*$', raw.decode('utf-8-sig'), maxsplit=1)
+        header, motion = re.split(r'(?im)^[ \t]*MOTION[ \t]*\r?$', raw.decode('utf-8-sig'), maxsplit=1)
     except (UnicodeError, ValueError) as exc:
         raise ValueError('无法识别 BVH 文件') from exc
     tokens = iter(re.findall(r'[^\s{}]+|[{}]', header))

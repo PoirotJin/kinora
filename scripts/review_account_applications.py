@@ -26,6 +26,14 @@ class Applications:
         if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
             raise ValueError('请填写申请说明（最多 500 字）')
         self.auth.throttle('application:' + peer, 'application:' + username)
+        with closing(self.auth.connect()) as db:
+            if username == PROTECTED or db.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
+                raise ValueError('该用户名不可申请，请更换用户名或联系管理员')
+            existing = db.execute('SELECT salt,digest,status FROM account_applications WHERE username=?', (username,)).fetchone()
+        if existing:
+            if not hmac.compare_digest(password_hash(password, existing[0]), existing[1]):
+                raise ValueError('该用户名已有申请，请更换用户名或使用原密码查询进度')
+            return {'status': existing[2], 'message': '已有申请，请在“申请进度”查看审批结果。'}
         salt = secrets.token_hex(16)
         digest = password_hash(password, salt)
         with closing(self.auth.connect()) as db, db:
