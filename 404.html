@@ -7,21 +7,22 @@
 <link rel="icon" type="image/png" href="/kinora/assets/kinora-icon.png">
 <style>
 @font-face { font-family: "MF Garamond"; src: url("/kinora/fonts/eb-garamond-latin-500-normal.woff2") format("woff2"); font-weight: 500; font-display: swap; }
-:root { --paper: #f3f1ec; --ink: #0b0b0b; --ink-2: #57544e; --rule: #d6d1c7; --mark: none; color-scheme: light; }
-@media (prefers-color-scheme: dark) { :root { --paper: #0f0f0e; --ink: #eeebe4; --ink-2: #b3aea4; --rule: #2e2c28; --mark: invert(1); color-scheme: dark; } }
+:root { --paper: #f8f8f7; --ink: #0b0b0c; --ink-2: #525256; --rule: rgba(11,11,12,.14); --mark: none; color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root { --paper: #0b0b0c; --ink: #f2f2f3; --ink-2: #9c9ca3; --rule: rgba(242,242,243,.14); --mark: invert(1); color-scheme: dark; } }
 * { box-sizing: border-box; }
-body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--paper); color: var(--ink); font: 15px/1.7 "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Microsoft YaHei", sans-serif; text-align: center; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--paper); color: var(--ink); font: 15px/1.7 "Hiragino Sans GB", "PingFang SC", "Helvetica Neue", Helvetica, Arial, sans-serif; text-align: center; -webkit-font-smoothing: antialiased; }
 .brand { display: inline-flex; align-items: center; gap: 10px; font: 500 40px/1 "MF Garamond", Georgia, serif; letter-spacing: -.025em; }
-.brand img { width: 40px; height: 40px; filter: var(--mark); }
+.brand img { width: 38px; height: 38px; filter: var(--mark); }
 p { margin: 22px 0 30px; color: var(--ink-2); }
-a.btn { margin: 4px; display: inline-flex; align-items: center; height: 44px; padding: 0 24px; background: var(--ink); color: var(--paper); text-decoration: none; letter-spacing: .12em; font-size: 13px; }
+a.btn { margin: 4px; display: inline-flex; align-items: center; height: 42px; padding: 0 22px; border: 1px solid var(--ink); border-radius: 1px; background: var(--ink); color: var(--paper); text-decoration: none; letter-spacing: .08em; font-size: 13px; }
+a.btn.ghost { background: transparent; color: var(--ink); }
 </style>
 </head>
 <body>
 <main>
   <div class="brand"><img src="/kinora/assets/kinora-mark.png" alt="">kinora</div>
   <p>这个页面不存在，可能已经移动或删除。<br><span lang="en">This page doesn’t exist. It may have been moved or removed.</span></p>
-  <a class="btn" href="/kinora/zh/">返回首页</a> <a class="btn" href="/kinora/" lang="en">Back to home</a>
+  <a class="btn" href="/kinora/zh/">返回首页</a> <a class="btn ghost" href="/kinora/" lang="en">Back to home</a>
 </main>
 </body>
 </html>

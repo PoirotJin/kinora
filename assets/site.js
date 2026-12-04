@@ -11,7 +11,9 @@
 
   // Theme: follow the system; the button pins the opposite choice for this visitor.
   const themeKey = 'kinora-theme';
-  try { const saved = localStorage.getItem(themeKey); if (saved) root.dataset.theme = saved; } catch (_) {}
+  const qTheme = new URLSearchParams(location.search).get('theme');
+  if (qTheme === 'light' || qTheme === 'dark') root.dataset.theme = qTheme;
+  else { try { const saved = localStorage.getItem(themeKey); if (saved) root.dataset.theme = saved; } catch (_) {} }
   document.getElementById('theme')?.addEventListener('click', () => {
     const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
     root.dataset.theme = dark ? 'light' : 'dark';
