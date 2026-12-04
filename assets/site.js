@@ -2,11 +2,11 @@
 (() => {
   const root = document.documentElement, en = root.lang === 'en';
   const T = en ? {
-    download: os => 'Download for ' + os, meta: v => 'Desktop ' + v + ' · prebuilt, ready to install',
-    source: tag => 'Desktop release: ' + tag + '. Server source and Gadget are versioned independently.'
+    download: os => 'Download for ' + os, meta: v => 'v' + v + ' · macOS / Ubuntu',
+    source: tag => tag
   } : {
-    download: os => '下载 ' + os + ' 版', meta: v => '桌面端 ' + v + ' · 已编译，下载即可安装',
-    source: tag => '桌面端发布：' + tag + '；服务端源码与 Gadget 各自独立版本。'
+    download: os => '下载 ' + os + ' 版', meta: v => 'v' + v + ' · macOS / Ubuntu',
+    source: tag => tag
   };
 
   // Theme: follow the system; the button pins the opposite choice for this visitor.

@@ -164,17 +164,7 @@ code, pre { font-family: var(--mono); font-size: 12px; }
 .lang .sep { padding: 0; color: var(--rule-mid); }
 
 /* Hero */
-.hero { padding: 76px 0 0; }
-.hero-eyebrow {
-  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
-  margin: 0 0 22px;
-  font-family: var(--mono); font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
-  color: var(--ink-2);
-  max-width: 100%;
-}
-.hero-eyebrow .signal-dot {
-  width: 6px; height: 6px; border-radius: 50%; background: var(--signal); flex: none;
-}
+.hero { padding: 72px 0 0; }
 .hero h1 {
   margin: 0;
   max-width: 17.5em;
@@ -189,41 +179,19 @@ code, pre { font-family: var(--mono); font-size: 12px; }
   font-size: 16px; line-height: 1.78;
   color: var(--ink-2);
 }
-.hero .chips {
-  margin: 26px 0 0;
-  display: flex; flex-wrap: wrap; gap: 8px 18px;
-  font-family: var(--mono); font-size: 11px; letter-spacing: .10em; text-transform: uppercase;
-  color: var(--ink-3);
-}
-.hero .chips span { display: inline-flex; align-items: center; gap: 8px; }
-.hero .chips span::before { content: ""; width: 4px; height: 4px; background: var(--ink-2); }
-.cta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin: 34px 0 0; }
+.cta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin: 32px 0 0; }
 .cta .meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); letter-spacing: .03em; margin-left: 4px; }
 
 /* Museum Plate Showcase */
 .plate {
-  margin: 60px 0 0;
+  margin: 48px 0 0;
   border: 1px solid var(--rule-mid);
   border-radius: var(--r);
   background: var(--surface);
   box-shadow: var(--plate-shadow);
   overflow: hidden;
 }
-.plate-bar {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px;
-  padding: 9px 16px;
-  background: var(--paper-2);
-  border-bottom: 1px solid var(--rule);
-  font-family: var(--mono); font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase;
-  color: var(--ink-3);
-}
-.plate-bar .plate-id { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); }
-.plate-bar .plate-id::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--signal); }
 .plate img { width: 100%; height: auto; }
-.shot-cap {
-  display: flex; justify-content: space-between; gap: 16px;
-  margin: 14px 0 0; font-size: 12px; color: var(--ink-3);
-}
 
 /* Sections */
 section.block { padding: 112px 0 0; }
@@ -273,12 +241,12 @@ section.block { padding: 112px 0 0; }
 .feature.flip { grid-template-columns: minmax(0, 7.4fr) minmax(0, 4.6fr); }
 .feature.flip .text { order: 2; }
 .feature h3 {
-  margin: 10px 0 14px;
+  margin: 0 0 18px;
   font: 300 clamp(24px, 2.5vw, 30px)/1.24 var(--sans);
   letter-spacing: -.02em;
 }
 .feature p { margin: 0 0 14px; color: var(--ink-2); font-size: 14.5px; }
-.feature ul { margin: 20px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
+.feature ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); }
 .feature li {
   padding: 11px 0 11px 16px; position: relative;
   border-bottom: 1px solid var(--rule); font-size: 13.5px; color: var(--ink);
@@ -321,7 +289,7 @@ section.block { padding: 112px 0 0; }
   display: flex; flex-direction: column; min-width: 0; max-width: 100%;
 }
 .path h3 {
-  margin: 10px 0 14px;
+  margin: 0 0 16px;
   font: 400 20px/1.28 var(--sans); letter-spacing: -.015em;
 }
 .path ol { margin: 0 0 18px; padding-left: 18px; color: var(--ink-2); font-size: 13.5px; line-height: 1.75; }
@@ -331,7 +299,6 @@ section.block { padding: 112px 0 0; }
   border: 1px solid rgba(255, 255, 255, .08); border-radius: var(--r);
   overflow-x: auto; line-height: 1.65;
 }
-.path .path-desc { margin: 0 0 18px; font-size: 13px; color: var(--ink-2); line-height: 1.68; }
 .path .more {
   margin-top: auto; padding-top: 12px; border-top: 1px solid var(--rule);
   font-size: 12.5px; font-weight: 500; text-decoration: none;
@@ -443,9 +410,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
   .hero { padding-top: 44px; }
   .hero h1 { font-size: 32px; line-height: 1.22; }
   .hero .lede { font-size: 14.5px; }
-  .plate { margin-top: 36px; }
-  .plate-bar { font-size: 9.5px; padding: 8px 12px; }
-  .shot-cap { flex-direction: column; gap: 3px; }
+  .plate { margin-top: 32px; }
   section.block { padding-top: 72px; }
   .flow { grid-template-columns: 1fr; }
   .paths { grid-template-columns: minmax(0, 1fr); }
