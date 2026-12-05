@@ -7,7 +7,7 @@ on:
         required: false
         default: ''
       staging_draft_id:
-        description: 'Private kinora-staging-<version> draft Release ID containing prebuilt macOS DMG, Ubuntu DEB, and optional wheels'
+        description: 'Private kinora-staging-<version> draft Release ID containing prebuilt macOS/Ubuntu installers, signed updater bundles (.app.tar.gz/.AppImage/.deb + .sig), and optional wheels'
         required: true
       release_notes:
         description: 'Optional custom release notes body (inspected by release_gate.py)'
@@ -107,7 +107,7 @@ jobs:
             aid=${row%%|*}
             aname=${row#*|}
             case "$aname" in
-              kinora_*_universal.dmg|kinora_*_amd64.deb|kinora_retarget_accel-*.whl)
+              kinora_*_universal.dmg|kinora-*-macos-universal.app.tar.gz|kinora-*-macos-universal.app.tar.gz.sig|kinora_*_amd64.deb|kinora_*_amd64.deb.sig|kinora-*-linux-x86_64.AppImage|kinora-*-linux-x86_64.AppImage.sig|kinora_*_x64-setup.exe|kinora_*_x64-setup.exe.sig|kinora_retarget_accel-*.whl)
                 gh api "repos/$GH_REPO/releases/assets/$aid" -H 'Accept: application/octet-stream' > "dist/$aname"
                 ;;
               *)
@@ -116,8 +116,16 @@ jobs:
                 ;;
             esac
           done
-          test "$(find dist -maxdepth 1 -name 'kinora_*_universal.dmg' | wc -l)" -eq 1
-          test "$(find dist -maxdepth 1 -name 'kinora_*_amd64.deb' | wc -l)" -eq 1
+          test -f "dist/kinora_${VERSION}_universal.dmg"
+          test -f "dist/kinora-${VERSION}-macos-universal.app.tar.gz"
+          test -f "dist/kinora-${VERSION}-macos-universal.app.tar.gz.sig"
+          test -f "dist/kinora_${VERSION}_amd64.deb"
+          test -f "dist/kinora_${VERSION}_amd64.deb.sig"
+      - name: Verify updater signatures and generate latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/generate_updater_manifest.py "$VERSION" dist
       - name: Gate and checksum all release artifacts
         shell: bash
         run: |
