@@ -2,7 +2,7 @@
 import argparse,hashlib,json,re,tempfile,zipfile
 from pathlib import Path
 from release_gate import inspect
-EXCLUDE={'.git','.venv','.retarget-venv','.kimodo-venv','.vendor','__pycache__','.pytest_cache','.DS_Store','runtime','ckpts','node_modules'}
+EXCLUDE={'.git','.venv','.retarget-venv','.kimodo-venv','.kora2-venv','.vendor','__pycache__','.pytest_cache','.DS_Store','runtime','ckpts','node_modules'}
 EXCLUDE_TOP={'tools'}
 EXCLUDE_SUFFIXES={'.pyc','.pyo'}
 ALLOWED={'.py','.js','.cjs','.css','.html','.json','.md','.txt','.toml','.rs','.xml','.urdf','.sh','.woff2','.yml','.yaml','.conf','.service','.timer','.applescript'}

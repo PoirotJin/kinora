@@ -102,24 +102,39 @@ def search(store, user, query):
             LEFT JOIN reviewdb.removed d ON d.motion_id=motion_id(m.number)
             LEFT JOIN reviewdb.quality_reports q ON q.motion_id=motion_id(m.number) AND q.version=?
             ORDER BY m.number''',[after]+tag_args+[__import__('review_research').VERSION]).fetchall()
+    from g2h.farm_index import motion_infos
     result=[];cursor=after;tokens=text.casefold().split()
-    for row in rows[:500]:
-        cursor=row[0]
-        if row[9]:continue
-        if selected is not None and cursor not in selected:continue
-        if quality and (row[10] or 'not_checked')!=quality:continue
-        prompt=json.loads(row[5]);review=json.loads(row[6]) if row[6] else None
-        if topic and row[3]!=topic:continue
-        duration=prompt.get('duration_s')
-        if (low or high!=100000) and (duration is None or not low<=float(duration)<=high):continue
-        actual=review.get('status') if review else 'pending'
-        if status and status not in direction_index.FILTERS and status!=actual:continue
-        if not all(t in prompt['text'].casefold() for t in tokens):continue
-        info=motion_info(store.root,row[:5])
-        if not info.get('location'):continue
-        info.update(text=prompt['text'],review=review,owner=row[7],request_id=row[8])
-        item=public_motion(info);item['duration']=prompt.get('duration_s');item['quality_status']=row[10] or 'not_checked';result.append(item)
-        if len(result)==limit:break
+    chunk_size=max(limit,32)
+    window=rows[:500]
+    pos=0
+    while pos<len(window) and len(result)<limit:
+        slice_rows=window[pos:pos+chunk_size]
+        pos+=len(slice_rows)
+        candidates=[]
+        for row in slice_rows:
+            if row[9]:continue
+            if selected is not None and row[0] not in selected:continue
+            if quality and (row[10] or 'not_checked')!=quality:continue
+            prompt=json.loads(row[5]);review=json.loads(row[6]) if row[6] else None
+            if topic and row[3]!=topic:continue
+            duration=prompt.get('duration_s')
+            if (low or high!=100000) and (duration is None or not low<=float(duration)<=high):continue
+            actual=review.get('status') if review else 'pending'
+            if status and status not in direction_index.FILTERS and status!=actual:continue
+            if not all(t in prompt['text'].casefold() for t in tokens):continue
+            candidates.append((row,prompt,review))
+        infos_by_number={row[0]:info for (row,_,_),info in zip(candidates,motion_infos(store.root,[row[:5] for row,_,_ in candidates]))}
+        candidates_by_number={row[0]:(row,prompt,review) for row,prompt,review in candidates}
+        for row in slice_rows:
+            cursor=row[0]
+            entry=candidates_by_number.get(cursor)
+            if entry is None:continue
+            row,prompt,review=entry
+            info=infos_by_number[cursor]
+            if not info.get('location'):continue
+            info.update(text=prompt['text'],review=review,owner=row[7],request_id=row[8])
+            item=public_motion(info);item['duration']=prompt.get('duration_s');item['quality_status']=row[10] or 'not_checked';result.append(item)
+            if len(result)==limit:break
     from review_tags import attach
     attach(store,result)
     more=bool(rows and (cursor<rows[-1][0] or len(rows)>500))

@@ -4,7 +4,9 @@ import hashlib
 
 def capabilities():
     from retarget_parameters import schema
-    from g2h.generation_backend import current_recipe, HY_MODEL, KIMODO_MODEL, KIMODO_MAX_SECONDS, kimodo_paths, kimodo_readiness
+    from g2h.generation_backend import (current_recipe, HY_MODEL, KIMODO_MODEL, KIMODO_MAX_SECONDS,
+                                        KORA2_MODEL, KORA2_MAX_SECONDS, kimodo_paths, kimodo_readiness,
+                                        kora2_paths, kora2_readiness)
     p=Path(__file__).resolve().parents[1];checkpoint=p/'ckpts/tencent/HY-Motion-1.0/latest.ckpt';config=checkpoint.parent/'config.yml'
     model=dict(id='HY-Motion-1.0',identity_kind='file-stat-v1',identity_available=False)
     if checkpoint.exists():
@@ -27,6 +29,18 @@ def capabilities():
             stat=checkpoint.stat();kimodo.update(bytes=stat.st_size,mtime_ns=stat.st_mtime_ns)
         if config.is_file():kimodo['config_sha256']=hashlib.sha256(config.read_bytes()).hexdigest()
         models.append(kimodo)
+    k_paths = kora2_paths(p)
+    if k_paths['checkpoint'].is_file() or recipe['model'] == KORA2_MODEL:
+        k_readiness = kora2_readiness(p)
+        k_ready = k_readiness['available']
+        kora2 = dict(id=KORA2_MODEL, identity_kind='file-stat-v1', identity_available=k_paths['checkpoint'].is_file(),
+                     default=recipe['model'] == KORA2_MODEL, readiness='ready' if k_ready else 'requires_runtime_preflight',
+                     assets_present=k_ready, duration_min_seconds=1, duration_max_seconds=KORA2_MAX_SECONDS,
+                     source_skeleton='human52', output_representation='human_smplh_y_up_v1',
+                     preview=True, native_bilingual=True)
+        if k_paths['checkpoint'].is_file():
+            stat = k_paths['checkpoint'].stat(); kora2.update(bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        models.append(kora2)
     return dict(models=models,generation_recipe=recipe,parameter_schema=schema(),task_schema_version='task-v1',poll_interval_seconds=10,
         idempotency=dict(generate='request_id: 8–80 safe characters',retarget='id: 32 lowercase hex; exact execution parameters must match'),
         steps=['search','motion','report','generate','retarget','retarget_report','source','download','cancel_generate','cancel'],

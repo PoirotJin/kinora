@@ -4,8 +4,10 @@ import errno
 import hashlib
 import inspect
 import json
+import logging
 import re
 import secrets as _secrets
+import sqlite3
 import stat
 from contextlib import closing
 from urllib.parse import parse_qs
@@ -14,10 +16,9 @@ from review_access import Forbidden,owner_of
 
 RECOVERY_HASH_BYTES = 32 * 1024 * 1024
 
-ROUTES={'identity':None,'recovery':'read','report':'read','retarget_report':'read','tags':'read','info':'read','generate':'generate','retarget':'retarget','retarget_batch':'retarget','retarget_batch_status':'read','events':'read','webhooks':'retarget','webhooks_revoke':'retarget','download':'read','import':'retarget','cancel':'retarget','search':'read','motion':'read','source':'read','cancel_generate':'generate'}
-ROUTES.update({'harness_capabilities':'read','harness_tasks':'read','harness_task':'read',
-               'harness_create':'generate','harness_feedback':'generate','harness_step':'generate',
-               'harness_cancel':'generate','harness_import':'generate'})
+from review_routes import GADGET_SCOPE_MAP
+
+ROUTES = dict(GADGET_SCOPE_MAP)
 
 
 def recovered_sources(folder,rows):
@@ -212,7 +213,15 @@ def handle_api(handler,parsed,write):
     queue=handler.server.retarget
     if name=='events' and not write:
         from gadget_events import stream_retarget_events
-        return stream_retarget_events(handler,queue,user,query)
+        token_raw = authorization[7:]
+        keys_store = Keys(root)
+        return stream_retarget_events(
+            handler,
+            queue,
+            user,
+            query,
+            auth_check=lambda: keys_store.check_active(token_raw, ROUTES[name]),
+        )
     if name=='webhooks':
         from gadget_events import Webhooks
         hooks=Webhooks(root)
@@ -300,17 +309,64 @@ def handle_api(handler,parsed,write):
             except (ValueError,KeyError,TypeError) as exc:
                 failed+=1
                 results.append({'index':idx,'id':item.get('id'),'motion_id':mid,'ok':False,'status_code':400,'error':str(exc),'reason':str(exc)})
+            except (OSError,sqlite3.Error) as exc:
+                failed+=1
+                logging.getLogger('kinora.http').warning(
+                    json.dumps({'event':'retarget_batch_item_db_error','index':idx,'exc_type':type(exc).__name__,'sqlite_errorcode':getattr(exc,'sqlite_errorcode',None)}, ensure_ascii=False)
+                )
+                msg='读取或保存失败，请重试'
+                results.append({'index':idx,'id':item.get('id'),'motion_id':mid,'ok':False,'status_code':503,'error':msg,'reason':msg})
+            except Exception as exc:
+                failed+=1
+                logging.getLogger('kinora.http').error(
+                    json.dumps({'event':'retarget_batch_item_error','index':idx,'exc_type':type(exc).__name__}, ensure_ascii=False)
+                )
+                msg='服务器内部错误'
+                results.append({'index':idx,'id':item.get('id'),'motion_id':mid,'ok':False,'status_code':500,'error':msg,'reason':msg})
         webhook_info=None
+        webhook_error=None
         if webhook_url is not None and submitted_ids:
             from gadget_events import Webhooks, notify_retarget_terminal
             hook_req={'url':webhook_url,'job_ids':submitted_ids}
             if webhook_secret is not None:hook_req['secret']=webhook_secret
-            webhook_info=Webhooks(root).create(user['username'],hook_req)
-            for row in terminal_rows:
-                notify_retarget_terminal(root,row,hooks=[webhook_info])
+            try:
+                webhook_info=Webhooks(root).create(user['username'],hook_req)
+            except ValueError as exc:
+                webhook_error={'status_code':400,'error':str(exc)}
+            except (OSError,sqlite3.Error) as exc:
+                logging.getLogger('kinora.http').warning(
+                    json.dumps({'event':'retarget_batch_webhook_db_error','exc_type':type(exc).__name__,'sqlite_errorcode':getattr(exc,'sqlite_errorcode',None)}, ensure_ascii=False)
+                )
+                webhook_error={'status_code':503,'error':'作业已提交，但 webhook 注册失败，请稍后单独创建或轮询状态'}
+            if webhook_info is not None:
+                # Durably requeue any already-terminal jobs in the outbox so reconciliation survives crashes/retries.
+                if hasattr(queue, 'requeue_outbox') and hasattr(queue, 'spawn_outbox_drain'):
+                    try:
+                        if queue.requeue_outbox(submitted_ids):
+                            queue.spawn_outbox_drain(limit=min(50, len(submitted_ids)), delays=(0, 1))
+                    except (OSError, sqlite3.Error) as exc:
+                        logging.getLogger('kinora.http').warning(
+                            json.dumps({'event':'retarget_batch_outbox_requeue_error','exc_type':type(exc).__name__}, ensure_ascii=False)
+                        )
+                else:
+                    terminal_by_id={r['id']:r for r in terminal_rows}
+                    try:
+                        current_rows=queue.get_many(submitted_ids,user).get('items') or []
+                    except Exception as exc:
+                        logging.getLogger('kinora.http').warning(
+                            json.dumps({'event':'retarget_batch_reconcile_read_error','exc_type':type(exc).__name__}, ensure_ascii=False)
+                        )
+                        current_rows=[]
+                    for cur in current_rows:
+                        if cur.get('status') in ('done','failed','cancelled'):
+                            terminal_by_id[cur['id']]=cur
+                    for row in terminal_by_id.values():
+                        notify_retarget_terminal(root,row,hooks=[webhook_info])
         payload={'submitted':submitted,'failed':failed,'items':results,'job_ids':submitted_ids}
         if webhook_info is not None:
             payload['webhook']=webhook_info
+        if webhook_error is not None:
+            payload['webhook_error']=webhook_error
         return handler.send(202 if submitted else 400,payload)
     if name=='retarget':
         if not write:

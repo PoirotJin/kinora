@@ -14,6 +14,7 @@ if __name__ == '__main__':
     for _entry in (str(_PROJECT / 'scripts'), str(_PROJECT)):
         if _entry not in sys.path:
             sys.path.insert(0, _entry)
+from g2h.db import ensure_schema, open_db
 from review_access import private_file,Forbidden
 
 SCOPES={'generate','retarget','read'}
@@ -39,19 +40,25 @@ class RateLimitExceeded(PermissionError):
         self.remaining = max(0, int(remaining))
         self.reason = message
 
+def _init_keys_schema(db):
+    db.executescript('''CREATE TABLE IF NOT EXISTS keys(
+      id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,
+      scopes TEXT NOT NULL,created REAL,expires REAL,revoked INTEGER DEFAULT 0,last_used REAL DEFAULT 0,account_salt TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS keys_owner ON keys(owner);
+      CREATE TABLE IF NOT EXISTS rates(id TEXT PRIMARY KEY,minute INTEGER,count INTEGER);
+      CREATE TABLE IF NOT EXISTS journal_server(singleton INTEGER PRIMARY KEY CHECK(singleton=1),subject TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS journal_accounts(owner TEXT PRIMARY KEY,created_event INTEGER NOT NULL,subject TEXT NOT NULL);''')
+
+
 class Keys:
     def __init__(self,root):
-        self.root=Path(root).resolve();self.path=private_file(self.root/'review/gadget/keys.sqlite3')
-        with closing(self.db()) as db:
-            db.executescript('''CREATE TABLE IF NOT EXISTS keys(
-              id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,
-              scopes TEXT NOT NULL,created REAL,expires REAL,revoked INTEGER DEFAULT 0,last_used REAL DEFAULT 0,account_salt TEXT NOT NULL);
-              CREATE INDEX IF NOT EXISTS keys_owner ON keys(owner);
-              CREATE TABLE IF NOT EXISTS rates(id TEXT PRIMARY KEY,minute INTEGER,count INTEGER);
-              CREATE TABLE IF NOT EXISTS journal_server(singleton INTEGER PRIMARY KEY CHECK(singleton=1),subject TEXT NOT NULL);
-              CREATE TABLE IF NOT EXISTS journal_accounts(owner TEXT PRIMARY KEY,created_event INTEGER NOT NULL,subject TEXT NOT NULL);''')
+        self.root=Path(root).resolve()
+        self.path=self.root/'review/gadget/keys.sqlite3'
+        ensure_schema(self.path, _init_keys_schema, wal=True, timeout=5.0, key='gadget_keys_v1')
     def db(self):
-        db=sqlite3.connect(self.path,timeout=3);db.row_factory=sqlite3.Row;return db
+        return open_db(self.path, mode='rw', timeout=5.0, row_factory=sqlite3.Row)
+    def ro_db(self):
+        return open_db(self.path, mode='ro', timeout=2.0, row_factory=sqlite3.Row)
     def list(self,owner):
         with closing(sqlite3.connect((self.root/'review/accounts.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=2)) as accounts:
             account=accounts.execute('SELECT salt,disabled,must_change FROM users WHERE username=?',(owner,)).fetchone()
@@ -105,6 +112,37 @@ class Keys:
             subject=db.execute('SELECT subject FROM journal_accounts WHERE owner=?',(owner,)).fetchone()[0]
             server=db.execute('SELECT subject FROM journal_server WHERE singleton=1').fetchone()[0]
         return dict(schema_version='gadget-account-v1',server_id=server,account_id=subject,username=owner)
+
+    def check_active(self, raw, scope):
+        """Read-only revocation/disablement check without consuming rate quota or writing last_used.
+
+        Returns 'active', 'revoked', or 'error' (transient DB/IO error; callers should not
+        misreport transient backend faults as credential revocation).
+        """
+        if not isinstance(raw, str) or not raw.startswith('mfg_') or len(raw) > 100:
+            return 'revoked'
+        now = time.time()
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        try:
+            with closing(self.ro_db()) as db:
+                row = db.execute(
+                    'SELECT owner,scopes,account_salt FROM keys WHERE digest=? AND revoked=0 AND expires>?',
+                    (digest, now),
+                ).fetchone()
+            if row is None:
+                return 'revoked'
+            granted_scopes = frozenset(json.loads(row['scopes']))
+            if scope is not None and scope not in granted_scopes:
+                return 'revoked'
+            accounts = self.root / 'review/accounts.sqlite3'
+            with closing(open_db(accounts, mode='ro', timeout=2.0)) as db:
+                user = db.execute(
+                    'SELECT disabled,must_change,salt FROM users WHERE username=?',
+                    (row['owner'],),
+                ).fetchone()
+            return 'active' if (user and not user[0] and not user[1] and user[2] == row['account_salt']) else 'revoked'
+        except (OSError, sqlite3.Error):
+            return 'error'
 
     def authenticate(self,raw,scope):
         if not isinstance(raw,str) or not raw.startswith('mfg_') or len(raw)>100:raise Forbidden('无效Gadget API Key')

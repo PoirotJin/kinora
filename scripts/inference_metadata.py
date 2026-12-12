@@ -37,7 +37,34 @@ def weight_identity(root):
 
 def cache_profile(root, model='HY-Motion-1.0', device_policy='auto'):
     root = Path(root)
-    from g2h.generation_backend import HY_MODEL, KIMODO_MODEL, KIMODO_ADAPTER, kimodo_paths
+    from g2h.generation_backend import (HY_MODEL, KIMODO_MODEL, KIMODO_ADAPTER, KORA2_MODEL,
+                                        KORA2_ADAPTER, kimodo_paths, kora2_paths)
+    if model == KORA2_MODEL:
+        paths = kora2_paths(root)
+        checkpoint = paths['checkpoint']
+        qwen3 = paths['qwen3']
+        if not checkpoint.is_file():
+            raise ValueError('Missing Kora 2 checkpoint: ' + str(checkpoint))
+        if not qwen3.is_dir() or not (qwen3 / 'config.json').is_file():
+            raise ValueError('Missing local Qwen3-Embedding-4B weights: ' + str(qwen3))
+        entries = list(islice(qwen3.iterdir(), 129))
+        if len(entries) > 128:
+            raise ValueError('Unexpected Kora 2 text encoder directory size')
+        qwen_files = [file_identity(p) for p in sorted(entries) if p.is_file()
+                      and p.suffix in ('.safetensors', '.json', '.txt', '.model')]
+        if not any(p.is_file() and p.suffix == '.safetensors' for p in entries):
+            raise ValueError('Missing local Qwen3-Embedding-4B safetensors: ' + str(qwen3))
+        return {
+            'version': 'kora2-qwen3-features-v1',
+            'model': model,
+            'checkpoint': file_identity(checkpoint),
+            'text_encoders': [{'directory': qwen3.name, 'files': qwen_files}],
+            'adapter_version': KORA2_ADAPTER,
+            'adapter_sha256': hashlib.sha256((root / 'g2h/kora2_adapter.py').read_bytes()).hexdigest(),
+            'worker_source_sha256': hashlib.sha256((root / 'scripts/collection_kora2.py').read_bytes()).hexdigest(),
+            'dtype_policy': 'qwen3-bfloat16',
+            'device_policy': 'cuda',
+        }
     if model == KIMODO_MODEL:
         paths = kimodo_paths(root)
         config = paths['checkpoint'] / 'config.yaml'

@@ -8,6 +8,7 @@ import ipaddress
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -20,11 +21,12 @@ import ssl
 import sys
 import threading
 import time
+import traceback
 from urllib.parse import urlsplit, parse_qs
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(PROJECT))
-from g2h.farm_index import motion_info, read_motion, short_id, motion_number
+from g2h.farm_index import motion_info, motion_infos, read_motion, short_id, motion_number
 from review_auth import Auth, TTL, AccountBlocked
 from review_calibration import CalibrationConflict
 from review_monitor import Monitor
@@ -32,21 +34,11 @@ from review_production import Production
 from review_storage import Storage
 from review_access import Forbidden,Removed,private_file,public_motion,owner_of,backfill_custom_owners
 
-DOWNLOAD_PATHS = frozenset((
-    '/api/storage/download', '/api/storage/archive', '/api/retarget/download',
-    '/api/retarget/repair-download', '/api/gadget/v1/download', '/api/gadget/v1/source',
-    '/api/harness/export', '/api/library/export',
-))
-DOWNLOAD_PATTERNS = (
-    re.compile(r'/api/harness/personal-assets/snapshots/[0-9a-f]{32}/download'),
-    re.compile(r'/api/harness/motions/[A-Za-z0-9_-]{1,96}/download'),
-    re.compile(r'/api/harness/robot-edits/[a-f0-9]{32}/download'),
-    re.compile(r'/desktop/releases/[A-Za-z0-9_.-]{1,180}'),
-)
+from review_routes import download_route_allowed
 
 
 def download_path_allowed(path):
-    return path in DOWNLOAD_PATHS or any(pattern.fullmatch(path) for pattern in DOWNLOAD_PATTERNS)
+    return download_route_allowed(path)
 
 
 def download_content_type(name):
@@ -93,16 +85,62 @@ def resolve_preview_assets(project=PROJECT, preview_assets=None):
     return Path(project) / 'data/human_rig'
 
 
+_GADGET_KIT_LOCK = threading.Lock()
+_GADGET_KIT_CACHE = {}
+HTTP_LOG = logging.getLogger('kinora.http')
+
+_ROUTE_PATTERNS = (
+    (re.compile(r'/api/motions/(?:m[0-9a-z]{8,}|ma_[0-9a-f]{32})'), '/api/motions/:id'),
+    (re.compile(r'/api/harness/tasks/[A-Za-z0-9_-]{1,96}'), '/api/harness/tasks/:id'),
+    (re.compile(r'/api/harness/motions/[A-Za-z0-9_-]{1,96}'), '/api/harness/motions/:id'),
+    (re.compile(r'/api/harness/robot-edits/[a-f0-9]{32}'), '/api/harness/robot-edits/:id'),
+    (re.compile(r'/api/harness/robots/robot_[0-9a-f]{32}'), '/api/harness/robots/:id'),
+    (re.compile(r'/api/harness/video-motion/[0-9a-f]{64}'), '/api/harness/video-motion/:id'),
+    (re.compile(r'/api/harness/personal-assets/(rigs|poses|objects|snapshots|snapshot-jobs)/[0-9a-f]{32}'), r'/api/harness/personal-assets/\1/:id'),
+    (re.compile(r'/api/users/[A-Za-z0-9_.-]{1,40}'), '/api/users/:user'),
+    (re.compile(r'/api/account-applications/[A-Za-z0-9_.-]{1,40}'), '/api/account-applications/:id'),
+    (re.compile(r'/desktop/releases/[A-Za-z0-9_.-]{1,180}'), '/desktop/releases/:file'),
+    (re.compile(r'/api/desktop/update/[^/]+/[^/]+/[^/]+'), '/api/desktop/update/:target/:arch/:version'),
+)
+
+
+_KNOWN_PREFIXES = ('/api/', '/desktop', '/account', '/admin', '/gadget/')
+_KNOWN_EXACT = frozenset(('/', '/app.js', '/style.css', '/admin-ops.js', '/admin-ops.css'))
+
+
+def route_template(path):
+    """Collapse dynamic path identifiers and unknown scanner paths for low-cardinality safe logs."""
+    result = str(path or '')
+    if result not in _KNOWN_EXACT and not result.startswith(_KNOWN_PREFIXES):
+        return '/other'
+    for pattern, repl in _ROUTE_PATTERNS:
+        result = pattern.sub(repl, result)
+    return result[:120]
+
+
+def _sanitized_frames(exc):
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    return [f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in frames[-6:]]
+
+
 def gadget_kit_bytes(web_root):
-    zip_path = Path(web_root) / 'gadget-kit.zip'
+    web_root = Path(web_root)
+    zip_path = web_root / 'gadget-kit.zip'
     if zip_path.is_file():
         return zip_path.read_bytes()
-    import tempfile
-    import build_gadget
-    with tempfile.TemporaryDirectory(prefix='gadget-kit-') as tmp:
-        staged = Path(tmp) / 'gadget-kit.zip'
-        build_gadget.build(staged)
-        return staged.read_bytes()
+    cache_key = str(web_root.resolve())
+    with _GADGET_KIT_LOCK:
+        cached = _GADGET_KIT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        import tempfile
+        import build_gadget
+        with tempfile.TemporaryDirectory(prefix='gadget-kit-') as tmp:
+            staged = Path(tmp) / 'gadget-kit.zip'
+            build_gadget.build(staged)
+            payload = staged.read_bytes()
+        _GADGET_KIT_CACHE[cache_key] = payload
+        return payload
 
 ISSUES = ['direction','gait','timing','foot_slide','floor_penetration','jitter','unnatural_pose','action_mismatch','start_end_pose','support_contact','self_penetration','root_gait_mismatch','other']
 
@@ -224,9 +262,10 @@ class Store:
             if status=='pending': sql+=' AND r.motion_id IS NULL'
             elif status and status not in direction_index.FILTERS: sql+=' AND r.status=?'; params.append(status)
             rows=db.execute(sql+' ORDER BY m.number LIMIT 51',params).fetchall()
+            page_rows = rows[:50]
+            infos = motion_infos(self.root, [row[:5] for row in page_rows])
             result=[]
-            for row in rows[:50]:
-                info=motion_info(self.root,row[:5])
+            for row, info in zip(page_rows, infos):
                 info.pop('location',None)
                 info.update(text=json.loads(row[5])['text'],review=json.loads(row[6]) if row[6] else None,
                             owner=row[7],request_id=row[8])
@@ -396,9 +435,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self,status,data,content_type='application/json; charset=utf-8',cookie=None,attachment=None,content_sha256=None,headers=None):
         raw=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if not isinstance(data,bytes) else data
+        self._response_status = status
         self.send_response(status)
         self.send_header('Content-Type',content_type)
         self.send_header('Content-Length',str(len(raw)))
+        req_id = getattr(self, '_request_id', None)
+        if req_id:
+            self.send_header('X-Request-Id', req_id)
         if content_sha256 is not None:
             self.send_header('X-MotionFarm-Content-SHA256',content_sha256)
         self.send_header('Cache-Control','no-store')
@@ -456,9 +499,13 @@ class Handler(BaseHTTPRequestHandler):
             if start>end or start>=size:return self.send(416,{'error':'文件范围超出大小'})
         stream.seek(start)
         remaining = max(0, end - start + 1)
-        self.send_response(206 if requested else 200)
+        self._response_status = 206 if requested else 200
+        self.send_response(self._response_status)
         self.send_header('Content-Type',content_type or download_content_type(name))
         self.send_header('Content-Length',str(remaining))
+        req_id = getattr(self, '_request_id', None)
+        if req_id:
+            self.send_header('X-Request-Id', req_id)
         self.send_header('Accept-Ranges','bytes')
         if requested:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
         self.send_header('Content-Disposition','attachment; filename="'+name+'"')
@@ -495,9 +542,15 @@ class Handler(BaseHTTPRequestHandler):
         return not required
 
     def dispatch(self,write=False):
+        started = time.monotonic()
+        self._request_id = secrets.token_hex(8)
+        self._response_status = None
+        self._route = ''
+        method = 'POST' if write else 'GET'
         try:
             parsed=urlsplit(self.path)
             path=parsed.path
+            self._route = route_template(path)
             if getattr(self.server,'download_only',False) and (
                 write or not download_path_allowed(path)
             ):
@@ -677,7 +730,7 @@ class Handler(BaseHTTPRequestHandler):
                 if op=='enable': return self.send(200,auth.set_disabled(name,False,**audit))
                 if op=='kick': return self.send(200,auth.kick(name,**audit))
                 password=auth.reset_password(name,**audit)
-                return self.send(200,{'username':name,'temporary_password':password,'must_change':True,'disabled':False})
+                return self.send(200,{'username':name,'temporary_password':password,'must_change':True,'disabled':auth.is_disabled(name)})
             if path=='/api/removed' and not write:
                 from review_trash import listing
                 return self.send(200,listing(self.server.store,user,parse_qs(parsed.query)))
@@ -854,10 +907,12 @@ class Handler(BaseHTTPRequestHandler):
                 value['reviewer']=user['username']
                 return self.send(200,store.save(match[1],value))
             if path=='/api/topics':
-                from g2h.generation_backend import current_recipe, KIMODO_MODEL
+                from g2h.generation_backend import (available_generation_models, current_recipe,
+                                                    KIMODO_MODEL, KORA2_MODEL)
                 model = current_recipe()['model']
                 return self.send(200,{'topics':store.topics(), 'generation':{
-                    'model':model, 'duration_max_seconds':120 if model==KIMODO_MODEL else 12}})
+                    'model':model, 'duration_max_seconds':120 if model in (KIMODO_MODEL, KORA2_MODEL) else 12,
+                    'models': available_generation_models(PROJECT)}})
             if path=='/api/motions':
                 owner=query.get('owner',[''])[0]
                 if owner=='me': owner=user['username']
@@ -920,9 +975,47 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             self.close_connection=True
             self.send(408,{'error':'请求读取超时，请重试'})
-        except (OSError,sqlite3.Error): self.send(503,{'error':'读取或保存失败，请重试；持续失败时检查服务器日志和磁盘。'})
-        except Exception:
+        except (OSError,sqlite3.Error) as exc:
+            HTTP_LOG.warning(
+                json.dumps({
+                    'event': 'http_backend_error',
+                    'request_id': self._request_id,
+                    'method': method,
+                    'route': self._route,
+                    'status': 503,
+                    'exc_type': type(exc).__name__,
+                    'errno': getattr(exc, 'errno', None),
+                    'sqlite_errorcode': getattr(exc, 'sqlite_errorcode', None),
+                }, ensure_ascii=False)
+            )
+            self.send(503,{'error':'读取或保存失败，请重试；持续失败时检查服务器日志和磁盘。'})
+        except Exception as exc:
+            HTTP_LOG.error(
+                json.dumps({
+                    'event': 'http_unhandled_error',
+                    'request_id': self._request_id,
+                    'method': method,
+                    'route': self._route,
+                    'status': 500,
+                    'exc_type': type(exc).__name__,
+                    'frames': _sanitized_frames(exc),
+                }, ensure_ascii=False)
+            )
             self.send(500,{'error':'服务器内部错误'})
+        finally:
+            if HTTP_LOG.isEnabledFor(logging.INFO):
+                HTTP_LOG.info(
+                    json.dumps({
+                        'event': 'http_request',
+                        'request_id': self._request_id,
+                        'method': method,
+                        'route': self._route,
+                        'status': self._response_status or 0,
+                        'duration_ms': round((time.monotonic() - started) * 1000.0, 2),
+                        'active_slots': getattr(self.server, 'active_slots', 0),
+                        'rejected_slots': getattr(self.server, 'rejected_slots', 0),
+                    }, ensure_ascii=False)
+                )
 
     def do_GET(self): self.dispatch()
     def do_POST(self): self.dispatch(True)
@@ -938,7 +1031,11 @@ class Server(ThreadingHTTPServer):
                     self.address_family=socket.AF_INET6
             except ValueError:
                 pass
-        self.slots=threading.BoundedSemaphore(32)
+        self.max_slots = 32
+        self.slots=threading.BoundedSemaphore(self.max_slots)
+        self._slot_lock = threading.Lock()
+        self.active_slots = 0
+        self.rejected_slots = 0
         self.secure=False
         self.origins=set()
         super().__init__(*args,**kwargs)
@@ -948,7 +1045,8 @@ class Server(ThreadingHTTPServer):
 
     def download_listener(self,port):
         downloads = Server(('127.0.0.1',port),self.RequestHandlerClass)
-        downloads.slots = threading.BoundedSemaphore(4)
+        downloads.max_slots = 4
+        downloads.slots = threading.BoundedSemaphore(downloads.max_slots)
         for name in ('store','web','auth','secure','origins','behind_proxy','storage','retarget'):
             setattr(downloads,name,getattr(self,name))
         if getattr(self,'tls_context',None) is not None:
@@ -970,12 +1068,58 @@ class Server(ThreadingHTTPServer):
             stop.set()
             worker.join(timeout=1)
 
+    def _reject_busy_plaintext(self, request):
+        body = json.dumps(
+            {'error': '服务器繁忙，请稍后重试', 'code': 'server_busy', 'retry_after_seconds': 2},
+            ensure_ascii=False,
+        ).encode('utf-8')
+        response = (
+            b'HTTP/1.1 503 Service Unavailable\r\n'
+            b'Content-Type: application/json; charset=utf-8\r\n'
+            b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
+            b'Retry-After: 2\r\n'
+            b'Cache-Control: no-store\r\n'
+            b'Connection: close\r\n\r\n' + body
+        )
+        try:
+            request.settimeout(0.2)
+            request.sendall(response)
+            try:
+                request.shutdown(socket.SHUT_WR)
+                request.recv(4096)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
     def process_request(self,request,address):
         if not self.slots.acquire(False):
+            with self._slot_lock:
+                self.rejected_slots += 1
+                rejected = self.rejected_slots
+                active = self.active_slots
+            if rejected <= 5 or rejected % 50 == 0:
+                HTTP_LOG.warning(
+                    json.dumps({
+                        'event': 'slots_full',
+                        'download_only': bool(getattr(self, 'download_only', False)),
+                        'active_slots': active,
+                        'max_slots': self.max_slots,
+                        'rejected_slots': rejected,
+                    }, ensure_ascii=False)
+                )
+            if getattr(self, 'tls_context', None) is None:
+                self._reject_busy_plaintext(request)
             request.close(); return
-        request.settimeout(15)
-        try: super().process_request(request,address)
-        except BaseException: self.slots.release(); raise
+        with self._slot_lock:
+            self.active_slots += 1
+        try:
+            request.settimeout(15)
+            super().process_request(request,address)
+        except BaseException:
+            with self._slot_lock:
+                self.active_slots = max(0, self.active_slots - 1)
+            self.slots.release(); raise
     def process_request_thread(self,request,address):
         try:
             context=getattr(self,'tls_context',None)
@@ -985,7 +1129,10 @@ class Server(ThreadingHTTPServer):
                 request.settimeout(15)
             super().process_request_thread(request,address)
         except (OSError,ssl.SSLError):request.close()
-        finally:self.slots.release()
+        finally:
+            with self._slot_lock:
+                self.active_slots = max(0, self.active_slots - 1)
+            self.slots.release()
 
 
 def default_origins(host, port, secure=False):
@@ -997,6 +1144,12 @@ def default_origins(host, port, secure=False):
 
 
 def main():
+    if not HTTP_LOG.handlers:
+        _handler = logging.StreamHandler(sys.stderr)
+        _handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
+        HTTP_LOG.addHandler(_handler)
+        HTTP_LOG.setLevel(logging.INFO)
+        HTTP_LOG.propagate = False
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host',default='127.0.0.1')
     parser.add_argument('--port',type=int,default=8765)

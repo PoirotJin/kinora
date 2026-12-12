@@ -96,7 +96,7 @@ def handle_public(handler, path, write):
         result = applications.submit(handler.body(), handler.peer()) if action == 'register' else applications.status(handler.body(), handler.peer())
         handler.send(200, result)
         return True
-    if action not in ('register', 'forgot', 'verify', 'reset') or not write:
+    if action not in ('forgot', 'verify', 'reset') or not write:
         handler.send(404, {'error': 'Not found'})
         return True
     if not ready:
@@ -106,9 +106,7 @@ def handle_public(handler, path, write):
     value = handler.body()
     peer = handler.peer()
     try:
-        if action == 'register':
-            result = accounts.register(value.get('email'), value.get('username'), value.get('password'), peer)
-        elif action == 'forgot':
+        if action == 'forgot':
             result = accounts.request_reset(value.get('email'), peer)
         elif action == 'verify':
             result = accounts.consume(value.get('token'), 'register', peer)

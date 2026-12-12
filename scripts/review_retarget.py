@@ -17,7 +17,9 @@ from review_access import Forbidden, private_file, check, active_account, cancel
 from retarget_limits import MAX_FRAMES, MAX_SECONDS
 
 PROJECT=Path(__file__).resolve().parents[1]
-ROBOT='unitree_g1_23dof'
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+ROBOT='casbot02_23dof'
 from retarget_robots import robot_spec, catalog
 ACTIVE=('queued','running','stopping')
 RETARGET_TIMEOUT_SECONDS=900
@@ -97,44 +99,93 @@ def _clean_engine_error(tail):
     return cleaned[:200] if cleaned else '求解器退出'
 
 
+_OUTBOX_DRAIN_LOCK = threading.Lock()
+
+
+def _init_retarget_schema(db):
+    db.executescript('''
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,owner TEXT,motion_id TEXT,
+        robot TEXT,status TEXT,created REAL,updated REAL,done INTEGER DEFAULT 0,
+        total INTEGER DEFAULT 0,message TEXT DEFAULT '',cancel INTEGER DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS jobs_active ON jobs(status,created);
+      CREATE TABLE IF NOT EXISTS turns(owner TEXT PRIMARY KEY,served REAL);
+      CREATE TABLE IF NOT EXISTS webhook_outbox(
+        job_id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created REAL NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt REAL NOT NULL DEFAULT 0,
+        claimed_until REAL NOT NULL DEFAULT 0,
+        lease_token TEXT NOT NULL DEFAULT '',
+        dispatched_at REAL,
+        exhausted_at REAL,
+        last_error TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS webhook_outbox_pending ON webhook_outbox(dispatched_at, exhausted_at, next_attempt);
+      DROP TRIGGER IF EXISTS jobs_terminal_outbox_insert;
+      CREATE TRIGGER jobs_terminal_outbox_insert
+      AFTER INSERT ON jobs
+      WHEN NEW.status IN ('done','failed','cancelled')
+      BEGIN
+        INSERT OR IGNORE INTO webhook_outbox(job_id, owner, status, created, next_attempt)
+        VALUES(NEW.id, COALESCE(NEW.owner, ''), NEW.status, COALESCE(NEW.updated, NEW.created, 0), 0);
+      END;
+      DROP TRIGGER IF EXISTS jobs_terminal_outbox_update;
+      CREATE TRIGGER jobs_terminal_outbox_update
+      AFTER UPDATE OF status ON jobs
+      WHEN NEW.status IN ('done','failed','cancelled') AND OLD.status IS NOT NEW.status
+      BEGIN
+        INSERT OR IGNORE INTO webhook_outbox(job_id, owner, status, created, next_attempt)
+        VALUES(NEW.id, COALESCE(NEW.owner, ''), NEW.status, COALESCE(NEW.updated, NEW.created, 0), 0);
+      END;
+    ''')
+    outbox_cols = {row['name'] for row in db.execute('PRAGMA table_info(webhook_outbox)')}
+    if 'lease_token' not in outbox_cols:
+        db.execute("ALTER TABLE webhook_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''")
+    if 'exhausted_at' not in outbox_cols:
+        db.execute('ALTER TABLE webhook_outbox ADD COLUMN exhausted_at REAL')
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
+    migrations = {
+        'retry_at': 'REAL NOT NULL DEFAULT 0',
+        'worker_slot': 'INTEGER',
+        'execution': "TEXT NOT NULL DEFAULT '{}'",
+        'cache_key': "TEXT NOT NULL DEFAULT ''",
+        'reused_from': "TEXT NOT NULL DEFAULT ''",
+        'requested_execution': "TEXT NOT NULL DEFAULT ''",
+        'reuse_prior_parameters': 'INTEGER NOT NULL DEFAULT 0',
+    }
+    for name, declaration in migrations.items():
+        if name not in columns:
+            db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
+    db.execute('CREATE INDEX IF NOT EXISTS jobs_reuse ON jobs(owner,motion_id,robot,status,created)')
+    # Older workers could write 'queued' after the user's cancellation.
+    db.execute("UPDATE jobs SET status='cancelled',message='已取消',retry_at=0,updated=? "
+               "WHERE status='queued' AND cancel=1", (time.time(),))
+    db.commit()
+
+
 class Retarget:
     def __init__(self,root):
+        from g2h.db import ensure_schema
         self.root=Path(root).resolve()
         self.folder=self.root/'review/retarget'
-        self.path=private_file(self.folder/'jobs.sqlite3')
+        self.path=self.folder/'jobs.sqlite3'
         self._progress_times={}
-        # Serialize initial WAL setup across the API and queue workers.
-        with private_file(self.folder / 'schema.lock').open('rb') as gate, closing(self.db()) as db:
-            fcntl.flock(gate, fcntl.LOCK_EX)
-            db.executescript('''PRAGMA journal_mode=WAL;
-              BEGIN IMMEDIATE;
-              CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,owner TEXT,motion_id TEXT,
-                robot TEXT,status TEXT,created REAL,updated REAL,done INTEGER DEFAULT 0,
-                total INTEGER DEFAULT 0,message TEXT DEFAULT '',cancel INTEGER DEFAULT 0);
-              CREATE INDEX IF NOT EXISTS jobs_active ON jobs(status,created);
-              CREATE TABLE IF NOT EXISTS turns(owner TEXT PRIMARY KEY,served REAL);''')
-            columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
-            migrations = {
-                'retry_at': 'REAL NOT NULL DEFAULT 0',
-                'worker_slot': 'INTEGER',
-                'execution': "TEXT NOT NULL DEFAULT '{}'",
-                'cache_key': "TEXT NOT NULL DEFAULT ''",
-                'reused_from': "TEXT NOT NULL DEFAULT ''",
-                'requested_execution': "TEXT NOT NULL DEFAULT ''",
-                'reuse_prior_parameters': 'INTEGER NOT NULL DEFAULT 0',
-            }
-            for name, declaration in migrations.items():
-                if name not in columns:
-                    db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
-            db.execute('CREATE INDEX IF NOT EXISTS jobs_reuse ON jobs(owner,motion_id,robot,status,created)')
-            # Older workers could write 'queued' after the user's cancellation.
-            db.execute("UPDATE jobs SET status='cancelled',message='已取消',retry_at=0,updated=? "
-                       "WHERE status='queued' AND cancel=1", (time.time(),))
-            db.commit()
+        ensure_schema(
+            self.path,
+            _init_retarget_schema,
+            lock_path=self.folder / 'schema.lock',
+            wal=True,
+            timeout=5.0,
+            row_factory=sqlite3.Row,
+            key='retarget_jobs_v3',
+        )
 
     def db(self):
-        db=sqlite3.connect(self.path,timeout=5);db.row_factory=sqlite3.Row
-        return db
+        from g2h.db import open_db
+        return open_db(self.path, mode='rw', timeout=5.0, row_factory=sqlite3.Row)
 
     def max_concurrency(self):
         """Maximum concurrent retarget slots feasible on this server."""
@@ -283,15 +334,138 @@ class Retarget:
         }
         return {'items':items,'missing':missing,'summary':summary}
 
-    def _notify_terminal(self,key,*,block=False):
-        try:
-            with closing(self.db()) as db:row=db.execute('SELECT * FROM jobs WHERE id=?',(key,)).fetchone()
-            if row is None or row['status'] not in ('done','failed','cancelled'):return
-            result=dict(row);self._enrich_jobs([result])
-            from gadget_events import notify_retarget_terminal
-            notify_retarget_terminal(self.root,result,block=block)
-        except Exception:
-            pass
+    def requeue_outbox(self, job_ids):
+        """Ensure terminal jobs in job_ids are queued for durable outbox reconciliation (e.g. after webhook registration)."""
+        if not job_ids:
+            return 0
+        placeholders = ','.join('?' for _ in job_ids)
+        now = time.time()
+        with closing(self.db()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute(
+                f"SELECT id, owner, status FROM jobs WHERE id IN ({placeholders}) AND status IN ('done','failed','cancelled')",
+                tuple(job_ids),
+            ).fetchall()
+            for r in rows:
+                db.execute(
+                    "INSERT INTO webhook_outbox(job_id, owner, status, created, attempts, next_attempt, claimed_until, lease_token, dispatched_at, exhausted_at, last_error) "
+                    "VALUES(?,?,?,?,0,0,0,'',NULL,NULL,'') "
+                    "ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, attempts=0, next_attempt=0, claimed_until=0, lease_token='', dispatched_at=NULL, exhausted_at=NULL, last_error=''",
+                    (r['id'], r['owner'] or '', r['status'], now),
+                )
+            db.commit()
+            return len(rows)
+
+    def drain_outbox(self, *, limit=20, job_ids=None, delays=(0, 1, 4), max_attempts=8, lease_seconds=60.0, time_budget_s=None):
+        """Claim and deliver durable terminal webhook outbox entries with lease-token fencing and backoff."""
+        started_monotonic = time.monotonic()
+        dispatched = 0
+        retried = 0
+        exhausted = 0
+        claimed_total = 0
+        from gadget_events import deliver_retarget_terminal_sync
+
+        for _ in range(int(limit)):
+            if time_budget_s is not None and (time.monotonic() - started_monotonic) >= float(time_budget_s):
+                break
+            now = time.time()
+            token = secrets.token_hex(8)
+            lease_until = now + max(10.0, float(lease_seconds))
+            with closing(self.db()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                if job_ids:
+                    placeholders = ','.join('?' for _ in job_ids)
+                    row = db.execute(
+                        f'SELECT job_id, attempts FROM webhook_outbox '
+                        f'WHERE dispatched_at IS NULL AND exhausted_at IS NULL AND next_attempt<=? AND claimed_until<=? '
+                        f'AND job_id IN ({placeholders}) ORDER BY created LIMIT 1',
+                        (now, now, *job_ids),
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        'SELECT job_id, attempts FROM webhook_outbox '
+                        'WHERE dispatched_at IS NULL AND exhausted_at IS NULL AND next_attempt<=? AND claimed_until<=? '
+                        'ORDER BY created LIMIT 1',
+                        (now, now),
+                    ).fetchone()
+                if row is None:
+                    db.commit()
+                    break
+                job_id, prev_attempts = row['job_id'], int(row['attempts'])
+                db.execute(
+                    'UPDATE webhook_outbox SET claimed_until=?, lease_token=? WHERE job_id=?',
+                    (lease_until, token, job_id),
+                )
+                db.commit()
+            claimed_total += 1
+            try:
+                with closing(self.db()) as db:
+                    jrow = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+                if jrow is None or jrow['status'] not in ('done', 'failed', 'cancelled'):
+                    ok, err = True, ''
+                else:
+                    result = dict(jrow)
+                    self._enrich_jobs([result])
+                    ok, _, err = deliver_retarget_terminal_sync(self.root, result, delays=delays)
+            except Exception as exc:
+                ok, err = False, f'{type(exc).__name__}: {exc}'
+
+            finished_at = time.time()
+            next_attempts = prev_attempts + 1
+            with closing(self.db()) as db, db:
+                if ok:
+                    cur = db.execute(
+                        "UPDATE webhook_outbox SET dispatched_at=?, attempts=?, last_error='', claimed_until=0, lease_token='' "
+                        'WHERE job_id=? AND lease_token=?',
+                        (finished_at, next_attempts, job_id, token),
+                    )
+                    if cur.rowcount:
+                        dispatched += 1
+                elif next_attempts >= max_attempts:
+                    cur = db.execute(
+                        "UPDATE webhook_outbox SET exhausted_at=?, attempts=?, last_error=?, claimed_until=0, lease_token='' "
+                        'WHERE job_id=? AND lease_token=?',
+                        (finished_at, next_attempts, err[:300], job_id, token),
+                    )
+                    if cur.rowcount:
+                        exhausted += 1
+                else:
+                    backoff = min(300.0, 5.0 * (2 ** min(next_attempts - 1, 6)))
+                    cur = db.execute(
+                        "UPDATE webhook_outbox SET attempts=?, next_attempt=?, last_error=?, claimed_until=0, lease_token='' "
+                        'WHERE job_id=? AND lease_token=?',
+                        (next_attempts, finished_at + backoff, err[:300], job_id, token),
+                    )
+                    if cur.rowcount:
+                        retried += 1
+        return {'claimed': claimed_total, 'dispatched': dispatched, 'retried': retried, 'exhausted': exhausted}
+
+    def spawn_outbox_drain(self, *, limit=10, delays=(0,), time_budget_s=15.0):
+        """Non-blocking single-flight background drain so tick() never blocks solver dispatch."""
+        if not _OUTBOX_DRAIN_LOCK.acquire(blocking=False):
+            return False
+
+        def _worker():
+            try:
+                self.drain_outbox(limit=limit, delays=delays, time_budget_s=time_budget_s)
+            except Exception:
+                pass
+            finally:
+                _OUTBOX_DRAIN_LOCK.release()
+
+        threading.Thread(target=_worker, name='retarget-outbox-drain', daemon=True).start()
+        return True
+
+    def _notify_terminal(self,key,*,block=False,join_timeout=10.0):
+        def _run():
+            try:
+                self.drain_outbox(limit=1, job_ids=[key], delays=(0, 1) if block else (0, 1, 4))
+            except Exception:
+                pass
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        if block:
+            t.join(timeout=float(join_timeout))
 
     def submit(self,value,user,store,handoff_from=None,*,reuse_prior_parameters=False):
         active_account(self.root,user['username'])
@@ -336,7 +510,10 @@ class Retarget:
                            (key,user['username'],mid,robot,'done',now,now,cached['done'],cached['total'],'已复用已有重定向结果，无需重新计算',cached['execution'],cached['cache_key'],cached['source'],execution))
                 db.commit()
                 self._notify_terminal(key)
-                return self.get(key,user)
+                try:
+                    return self.get(key,user)
+                except (OSError,sqlite3.Error):
+                    return {'id':key,'owner':user['username'],'motion_id':mid,'robot':robot,'status':'done','done':cached['done'],'total':cached['total']}
             if handoff_from is not None:
                 parent=db.execute('SELECT owner,status,cancel FROM jobs WHERE id=?',(handoff_from,)).fetchone()
                 if not parent or parent['owner']!=user['username'] or parent['cancel'] or parent['status'] not in ('queued','running'):
@@ -356,7 +533,10 @@ class Retarget:
             db.commit()
         if handoff_from is not None:
             self._notify_terminal(handoff_from)
-        return self.get(key,user)
+        try:
+            return self.get(key,user)
+        except (OSError,sqlite3.Error):
+            return {'id':key,'owner':user['username'],'motion_id':mid,'robot':robot,'status':'queued','done':0,'total':0}
 
     def status(self,user,query=None):
         watch_id = (query or {}).get('watch', [''])[0]
@@ -530,6 +710,7 @@ class Retarget:
     def tick(self,slot=0,wait=False,stop=None,custom_only=False):
         if type(slot) is not int or not 0<=slot<SLOT_LIMIT:raise ValueError('Unsupported worker slot')
         self.revoke_inactive()
+        self.spawn_outbox_drain(limit=10, delays=(0,))
         with closing(self.db()) as db:
             if not db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running','stopping') AND retry_at<=? AND (?=0 OR substr(robot,1,6)='robot_') LIMIT 1",(time.time(),int(custom_only))).fetchone():return
         lock=open(self.folder/('worker.lock' if slot==0 else 'worker-%d.lock'%slot),'a')
@@ -652,6 +833,8 @@ class Retarget:
             from retarget_cache import engine_for, retarget_python
             python=retarget_python()
             engine=engine_for(self.root,row['motion_id'],row['robot'],row['execution'])
+            if engine=='retarget_engine_upright_v4.py' and (json.loads(row['execution']).get('preset') or json.loads(row['execution']).get('parameters',{}) != __import__('retarget_parameters').validate({})):
+                raise ValueError('该研究批次使用固定版本求解器，不接受个人方案或自定义参数；请以新源动作导入运行')
             command=[str(python),str(PROJECT/'scripts/retarget_dispatch.py'),engine,'--root',str(self.root),'--job',key,'--motion',row['motion_id'],'--robot',row['robot']]
             with open(folder/'engine.log','w') as log:
                 active_account(self.root,row['owner'])
