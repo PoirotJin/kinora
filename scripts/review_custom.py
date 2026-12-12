@@ -41,42 +41,50 @@ def visible_topics(config):
     return [t for t in topics if t['id'] != 'custom'] + [TOPIC]
 
 
+def _init_custom_schema(db):
+    db.executescript('''
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS requests(
+        id TEXT PRIMARY KEY,description TEXT,n INTEGER,duration INTEGER,owner TEXT,
+        created REAL,updated REAL,status TEXT DEFAULT 'queued',done INTEGER DEFAULT 0,
+        seed INTEGER,prompt TEXT DEFAULT '',message TEXT DEFAULT '',attempts INTEGER DEFAULT 0,
+        retry_at REAL DEFAULT 0,cancel INTEGER DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS custom_status ON requests(status,retry_at,created);
+      CREATE TABLE IF NOT EXISTS sequence(id INTEGER PRIMARY KEY,next_seed INTEGER);
+      INSERT OR IGNORE INTO sequence VALUES(1,0);
+      CREATE TABLE IF NOT EXISTS user_turns(owner TEXT PRIMARY KEY,gpu REAL DEFAULT 0,prepare REAL DEFAULT 0);
+    ''')
+    columns = {row[1] for row in db.execute('PRAGMA table_info(requests)')}
+    if 'prompt_mode' not in columns:
+        db.execute("ALTER TABLE requests ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'translate'")
+
+    for name,sql in [('generation_recipe', "TEXT NOT NULL DEFAULT '{\"model\":\"HY-Motion-1.0\",\"cfg_scale\":5.0}'"),('lineage', "TEXT NOT NULL DEFAULT '{}'"),('inference_seed','INTEGER'),('rewrite_model',"TEXT NOT NULL DEFAULT 'qwen-default'"),('rewrite_meta',"TEXT NOT NULL DEFAULT '{}'"),('progress_checked','INTEGER NOT NULL DEFAULT 0'),('scene','TEXT')]:
+        if name not in columns:
+            db.execute('ALTER TABLE requests ADD COLUMN '+name+' '+sql)
+    db.commit()
+
+
 class Custom:
     def __init__(self, root):
-        from review_access import private_file
+        from g2h.db import ensure_schema
 
         self.root = Path(root).resolve()
         self.folder = self.root/'review/custom'
-        # SQLite's first switch to WAL can fail immediately under concurrent
-        # initialization. Serialize setup across service and worker processes.
-        with private_file(self.folder / 'schema.lock').open('rb') as gate, closing(self.db()) as db:
-            fcntl.flock(gate, fcntl.LOCK_EX)
-            db.executescript('''PRAGMA journal_mode=WAL;
-              BEGIN IMMEDIATE;
-              CREATE TABLE IF NOT EXISTS requests(
-                id TEXT PRIMARY KEY,description TEXT,n INTEGER,duration INTEGER,owner TEXT,
-                created REAL,updated REAL,status TEXT DEFAULT 'queued',done INTEGER DEFAULT 0,
-                seed INTEGER,prompt TEXT DEFAULT '',message TEXT DEFAULT '',attempts INTEGER DEFAULT 0,
-                retry_at REAL DEFAULT 0,cancel INTEGER DEFAULT 0);
-              CREATE INDEX IF NOT EXISTS custom_status ON requests(status,retry_at,created);
-              CREATE TABLE IF NOT EXISTS sequence(id INTEGER PRIMARY KEY,next_seed INTEGER);
-              INSERT OR IGNORE INTO sequence VALUES(1,0);
-              CREATE TABLE IF NOT EXISTS user_turns(owner TEXT PRIMARY KEY,gpu REAL DEFAULT 0,prepare REAL DEFAULT 0);
-            ''')
-            columns = {row[1] for row in db.execute('PRAGMA table_info(requests)')}
-            if 'prompt_mode' not in columns:
-                db.execute("ALTER TABLE requests ADD COLUMN prompt_mode TEXT NOT NULL DEFAULT 'translate'")
-
-            for name,sql in [('generation_recipe', "TEXT NOT NULL DEFAULT '{\"model\":\"HY-Motion-1.0\",\"cfg_scale\":5.0}'"),('lineage', "TEXT NOT NULL DEFAULT '{}'"),('inference_seed','INTEGER'),('rewrite_model',"TEXT NOT NULL DEFAULT 'qwen-default'"),('rewrite_meta',"TEXT NOT NULL DEFAULT '{}'"),('progress_checked','INTEGER NOT NULL DEFAULT 0'),('scene','TEXT')]:
-                if name not in columns:
-                    db.execute('ALTER TABLE requests ADD COLUMN '+name+' '+sql)
-            db.commit()
+        self.path = self.folder/'jobs.sqlite3'
+        # SQLite's first switch to WAL and schema migrations run once per process/inode,
+        # serialized across processes by schema.lock rather than on every hot request.
+        ensure_schema(
+            self.path,
+            _init_custom_schema,
+            lock_path=self.folder / 'schema.lock',
+            wal=True,
+            timeout=5.0,
+            key='custom_jobs_v1',
+        )
 
     def db(self):
-        from review_access import private_file
-        db = sqlite3.connect(private_file(self.folder/'jobs.sqlite3'), timeout=2)
-        db.row_factory = sqlite3.Row
-        return db
+        from g2h.db import open_db
+        return open_db(self.path, mode='rw', timeout=5.0, row_factory=sqlite3.Row)
 
     def owner_role(self, owner):
         from review_access import active_account
@@ -104,16 +112,31 @@ class Custom:
         n,duration = value.get('n'),value.get('duration')
         if type(n) is not int or not 1 <= n <= 10000:raise ValueError('N 必须为 1–10000 的整数')
         if type(duration) is not int or not 1 <= duration <= 120:raise ValueError('时长必须为 1–120 秒的整数')
+        from g2h.generation_backend import (current_recipe, recipe_for_model, KIMODO_MODEL, KORA2_MODEL,
+                                            kimodo_readiness, kora2_readiness)
+        requested_model = value.get('generator_model')
+        if requested_model is not None:
+            if not isinstance(requested_model, str) or not requested_model.strip():
+                raise ValueError('无效生成模型')
+            try:
+                generation = recipe_for_model(requested_model.strip())
+            except ValueError as exc:
+                raise ValueError('不支持的生成模型：' + requested_model.strip()) from exc
+        else:
+            generation = current_recipe()
+        mode=value.get('prompt_mode','native' if generation['model']==KORA2_MODEL else 'translate')
+        if mode not in ('translate','exact_english','native'):raise ValueError('无效提示词模式')
+        if mode=='native' and generation['model']!=KORA2_MODEL:
+            raise ValueError('仅 Kora 2 Preview 支持中/英原生直出模式')
         scene = None
         if 'scene' in value:
             from g2h.human_interaction import check
             check(value['scene'], duration * 30)
-            if n != 1 or value.get('prompt_mode') != 'exact_english':
-                raise ValueError('人体场景需提交单条英文原文生成')
+            allowed_scene_modes = ('exact_english', 'native') if generation['model'] == KORA2_MODEL else ('exact_english',)
+            if n != 1 or mode not in allowed_scene_modes:
+                raise ValueError('人体场景需提交单条动作生成（Kimodo 需英文原文，Kora 2 支持原生直出）')
             scene = json.dumps(value['scene'], sort_keys=True, allow_nan=False)
         description=description.strip()
-        mode=value.get('prompt_mode','translate')
-        if mode not in ('translate','exact_english'):raise ValueError('无效提示词模式')
         if mode=='exact_english':
             import MotionFarm as farm
             low,high=(8,120) if scene is not None else (12,70)
@@ -151,16 +174,17 @@ class Custom:
             old=db.execute('SELECT * FROM requests WHERE id=?',(key,)).fetchone()
             if old:
                 legacy_local=old['prompt_mode']=='exact_english' and old['rewrite_meta']=='{}' and source in ('local_agent', 'semantic_retry') and not original and not agent
-                if (old['description'],old['n'],old['duration'],old['owner'],old['prompt_mode'])!=(description,n,duration,owner,mode) or old['inference_seed']!=inference_seed or old['lineage']!=lineage or old['scene']!=scene or (old['rewrite_model'] if old['prompt_mode']=='translate' else '')!=rewrite_model or (old['rewrite_meta']!=rewrite_meta and not legacy_local):
+                old_model=json.loads(old['generation_recipe']).get('model')
+                if (old['description'],old['n'],old['duration'],old['owner'],old['prompt_mode'])!=(description,n,duration,owner,mode) or old['inference_seed']!=inference_seed or old['lineage']!=lineage or old['scene']!=scene or (old['rewrite_model'] if old['prompt_mode']=='translate' else '')!=rewrite_model or (old['rewrite_meta']!=rewrite_meta and not legacy_local) or (requested_model is not None and old_model!=generation['model']):
                     raise ValueError('请求编号已用于其他参数')
                 return {'request_id':key}
-            from g2h.generation_backend import current_recipe, KIMODO_MODEL, kimodo_readiness
-            generation = current_recipe()
-            if scene is not None and generation['model'] != KIMODO_MODEL:
-                raise ValueError('人体场景需要 Kimodo Human52 生成链路')
+            if scene is not None and generation['model'] not in (KIMODO_MODEL, KORA2_MODEL):
+                raise ValueError('人体场景需要 Kimodo 或 Kora 2 Human52 生成链路')
             if generation['model'] == KIMODO_MODEL and not kimodo_readiness(PROJECT)['available']:
                 raise ValueError('Kimodo 模型尚未完成安装与生成验证')
-            limit = 120 if generation['model'] == KIMODO_MODEL else 12
+            if generation['model'] == KORA2_MODEL and not kora2_readiness(PROJECT)['available']:
+                raise ValueError('Kora 2 Preview 模型尚未完成安装与生成验证')
+            limit = 120 if generation['model'] in (KIMODO_MODEL, KORA2_MODEL) else 12
             if duration > limit:
                 raise ValueError('当前模型时长上限为 %d 秒' % limit)
             if source_motion is not None:
@@ -289,6 +313,10 @@ class Custom:
                 except (OSError,ValueError,sqlite3.Error):pass
             row.pop('progress_checked',None)
             row.pop('seed')
+            try:
+                row['generator_model']=json.loads(row.get('generation_recipe') or '{}').get('model')
+            except ValueError:
+                row['generator_model']=None
             phase,position=ranks.get(row['id'],(None,None))
             row['queue_phase']=phase
             row['queue_position']=position if (admin or row.get('owner')==(user or {}).get('username')) else None
@@ -338,13 +366,13 @@ class Custom:
         manifest=self.folder/key/'manifest.json'
         if not manifest.exists():return {'items':[], 'next_after':None}
         item=json.loads(manifest.read_text())['prompts'][0]
-        from g2h.farm_index import short_id,motion_info
+        from g2h.farm_index import motion_infos
         with closing(sqlite3.connect(self.root/'prompts.sqlite3',timeout=2)) as db:
             rows=db.execute('SELECT number,task_id,text_id,topic,seed FROM motion_links WHERE topic=? AND text_id=? AND seed>=? AND seed<? AND number>? ORDER BY number LIMIT 51',
                 ('custom',item['id'],row['seed'],row['seed']+row['n'],after)).fetchall()
         items=[]
-        for r in rows[:50]:
-            info=motion_info(self.root,r);info.pop('location',None)
+        for info in motion_infos(self.root, rows[:50]):
+            info.pop('location',None)
             info['text']=item['text'];items.append(info)
         from review_access import hidden,claim_owners,owners_map,public_motion
         ids=[i['motion_id'] for i in items]
@@ -373,22 +401,23 @@ class Custom:
         if not row:return
         key=row['id']
         if row['cancel']:self.update(key,status='cancelled');return
-        if not self.claim(row,'prepare','正在校验英文原文并建立索引' if row['prompt_mode']=='exact_english' else '所选模型正在转换英文描述；自动生产继续运行'):return
+        if not self.claim(row,'prepare','正在准备原生双语提示词并建立索引' if row['prompt_mode']=='native' else '正在校验英文原文并建立索引' if row['prompt_mode']=='exact_english' else '所选模型正在转换英文描述；自动生产继续运行'):return
         folder=self.folder/key;folder.mkdir(exist_ok=True)
         try:
             response_path=folder/'response.json'
             from g2h.api_usage import billed_to
             usage=self.root/'review/api_usage.sqlite3'
             self.owner_role(row['owner'])
-            from g2h.generation_backend import KIMODO_MODEL
+            from g2h.generation_backend import KIMODO_MODEL, KORA2_MODEL
             # Kimodo translations are planned as segments: Qwen decides how a request of any
-            # length divides into windows. Exact English keeps the user's single text.
+            # length divides into windows. Exact English & Kora 2 native keep the user's text.
             segments=None
-            segmented=json.loads(row['generation_recipe'])['model']==KIMODO_MODEL and row['prompt_mode']!='exact_english'
+            recipe_model=json.loads(row['generation_recipe'])['model']
+            segmented=recipe_model==KIMODO_MODEL and row['prompt_mode']=='translate'
             if segmented:response,text,segments=self.plan(row,folder,usage)
-            elif row['prompt_mode']=='exact_english':
-                response={'model':'user-provided-exact-english','id':key,
-                          'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'supported':True,'text':row['description'],'reason':''})}}]}
+            elif row['prompt_mode'] in ('exact_english','native'):
+                response={'model':'kora2-native-bilingual' if row['prompt_mode']=='native' else 'user-provided-exact-english','id':key,
+                          'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'supported':True,'text':row['description'],'reason':''},ensure_ascii=False)}}]}
                 checkpoint_json(response_path,response)
             elif response_path.exists():response=json.loads(response_path.read_text())
             else:
@@ -421,12 +450,15 @@ class Custom:
                 if not isinstance(value,dict) or type(value.get('supported')) is not bool:raise ValueError('重写模型返回格式无效')
                 if not value['supported']:raise ValueError('描述暂不适用：'+str(value.get('reason','请改为单人动作描述'))[:120])
                 text=value.get('text')
-                low,high=(8,120) if row['scene'] is not None else (12,70)
-                max_chars=2000 if row['scene'] is not None else 1000
-                if not farm.english_surface(text) or not text.startswith('A person ') or not low<=len(text.split())<=high or len(text)>max_chars:
-                    raise ValueError('提示词不符合长度和英文约束')
+                if row['prompt_mode']!='native':
+                    low,high=(8,120) if row['scene'] is not None else (12,70)
+                    max_chars=2000 if row['scene'] is not None else 1000
+                    if not farm.english_surface(text) or not text.startswith('A person ') or not low<=len(text.split())<=high or len(text)>max_chars:
+                        raise ValueError('提示词不符合长度和英文约束')
+                elif not isinstance(text,str) or not 2<=len(text.strip())<=2000:
+                    raise ValueError('动作描述需为 2–2000 个字符')
             from g2h import segment_planner
-            policy='exact_english_v1' if row['prompt_mode']=='exact_english' else segment_planner.VERSION if segmented else 'custom_v2_body_clearance_v1'
+            policy='kora2_native_bilingual_v1' if row['prompt_mode']=='native' else 'exact_english_v1' if row['prompt_mode']=='exact_english' else segment_planner.VERSION if segmented else 'custom_v2_body_clearance_v1'
             options = {}
             if segments:
                 options['segments'] = segments

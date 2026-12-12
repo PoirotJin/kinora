@@ -28,19 +28,19 @@ def limits():
     return result
 
 
-def connect(root):
-    path=Path(root)/'review/resource_quota.sqlite3'
-    path.parent.mkdir(parents=True,exist_ok=True)
-    try:fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o600)
-    except FileExistsError:pass
-    else:os.close(fd)
-    db=sqlite3.connect(path,timeout=3)
+def _init_resource_quota_schema(db):
     db.executescript('''CREATE TABLE IF NOT EXISTS reservations(
       id TEXT PRIMARY KEY,owner TEXT NOT NULL,kind TEXT NOT NULL,ts REAL NOT NULL,
       reserved REAL NOT NULL,charged REAL NOT NULL,state TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS resource_owner_kind_ts ON reservations(owner,kind,ts);
     ''')
-    return db
+
+
+def connect(root):
+    from g2h.db import ensure_schema, open_db
+    path=Path(root)/'review/resource_quota.sqlite3'
+    ensure_schema(path, _init_resource_quota_schema, wal=True, timeout=5.0, key='resource_quota_v1')
+    return open_db(path, mode='rw', timeout=5.0)
 
 
 def usage(db,owner,kind,now):

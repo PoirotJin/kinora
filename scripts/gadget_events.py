@@ -103,43 +103,46 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
+def _init_webhooks_schema(db):
+    db.executescript('''
+      CREATE TABLE IF NOT EXISTS webhooks(
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        url TEXT NOT NULL,
+        secret TEXT NOT NULL,
+        events TEXT NOT NULL,
+        job_ids TEXT NOT NULL DEFAULT '[]',
+        created REAL NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE INDEX IF NOT EXISTS webhooks_owner ON webhooks(owner, active);
+      CREATE TABLE IF NOT EXISTS deliveries(
+        id TEXT PRIMARY KEY,
+        webhook_id TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        event TEXT NOT NULL,
+        status TEXT NOT NULL,
+        http_status INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        created REAL NOT NULL,
+        delivered_at REAL
+      );
+      CREATE INDEX IF NOT EXISTS deliveries_owner ON deliveries(owner, created DESC);
+    ''')
+
+
 class Webhooks:
     def __init__(self, root):
+        from g2h.db import ensure_schema
         self.root = Path(root).resolve()
-        self.path = private_file(self.root / 'review/gadget/events.sqlite3')
-        with closing(self.db()) as db:
-            db.executescript('''PRAGMA journal_mode=WAL;
-              CREATE TABLE IF NOT EXISTS webhooks(
-                id TEXT PRIMARY KEY,
-                owner TEXT NOT NULL,
-                url TEXT NOT NULL,
-                secret TEXT NOT NULL,
-                events TEXT NOT NULL,
-                job_ids TEXT NOT NULL DEFAULT '[]',
-                created REAL NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1
-              );
-              CREATE INDEX IF NOT EXISTS webhooks_owner ON webhooks(owner, active);
-              CREATE TABLE IF NOT EXISTS deliveries(
-                id TEXT PRIMARY KEY,
-                webhook_id TEXT NOT NULL,
-                owner TEXT NOT NULL,
-                job_id TEXT NOT NULL,
-                event TEXT NOT NULL,
-                status TEXT NOT NULL,
-                http_status INTEGER,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT '',
-                created REAL NOT NULL,
-                delivered_at REAL
-              );
-              CREATE INDEX IF NOT EXISTS deliveries_owner ON deliveries(owner, created DESC);
-            ''')
+        self.path = self.root / 'review/gadget/events.sqlite3'
+        ensure_schema(self.path, _init_webhooks_schema, wal=True, timeout=5.0, key='gadget_events_v1')
 
     def db(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        return db
+        from g2h.db import open_db
+        return open_db(self.path, mode='rw', timeout=5.0, row_factory=sqlite3.Row)
 
     def check_capacity(self, owner):
         with closing(self.db()) as db:
@@ -224,22 +227,41 @@ class Webhooks:
             matched.append(dict(id=r['id'], url=r['url'], secret=r['secret']))
         return matched
 
+    def is_delivered(self, delivery_id):
+        with closing(self.db()) as db:
+            row = db.execute(
+                "SELECT 1 FROM deliveries WHERE id=? AND status='delivered'",
+                (delivery_id,),
+            ).fetchone()
+        return row is not None
+
     def record_delivery(self, delivery_id, webhook_id, owner, job_id, event_name, status, http_status, attempts, last_error, delivered_at):
         with closing(self.db()) as db, db:
             db.execute(
-                'INSERT OR REPLACE INTO deliveries(id,webhook_id,owner,job_id,event,status,http_status,attempts,last_error,created,delivered_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO deliveries(id,webhook_id,owner,job_id,event,status,http_status,attempts,last_error,created,delivered_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?) '
+                'ON CONFLICT(id) DO UPDATE SET '
+                'status=excluded.status, http_status=excluded.http_status, attempts=excluded.attempts, '
+                'last_error=excluded.last_error, delivered_at=COALESCE(excluded.delivered_at, deliveries.delivered_at) '
+                "WHERE deliveries.status != 'delivered'",
                 (delivery_id, webhook_id, owner, job_id, event_name, status, http_status, attempts, last_error[:300], time.time(), delivered_at),
             )
 
 
-def _deliver_one(root, hook, owner, job_id, event_name, payload_bytes):
-    delivery_id = 'dlv_' + secrets.token_hex(12)
+def stable_delivery_id(webhook_id, job_id, event_name):
+    """Deterministic delivery ID per (webhook, job, event) for idempotent deduplication."""
+    digest = hashlib.sha256(f'{webhook_id}:{job_id}:{event_name}'.encode('utf-8')).hexdigest()
+    return 'dlv_' + digest[:24]
+
+
+def _deliver_one(root, hook, owner, job_id, event_name, payload_bytes, *, delays=(0, 1, 4)):
+    delivery_id = stable_delivery_id(hook['id'], job_id, event_name)
+    webhooks = Webhooks(root)
+    if webhooks.is_delivered(delivery_id):
+        return True, ''
     sig = hmac.new(hook['secret'].encode('utf-8'), payload_bytes, hashlib.sha256).hexdigest()
     last_error = ''
     http_status = None
-    delays = (0, 1, 4)
-    webhooks = Webhooks(root)
     for attempt, delay in enumerate(delays, 1):
         if delay:
             time.sleep(delay)
@@ -266,12 +288,19 @@ def _deliver_one(root, hook, owner, job_id, event_name, payload_bytes):
                 conn = _PinnedHTTPConnection(parsed.hostname, port, pinned_ip, timeout=8)
             conn.request('POST', target_path, body=payload_bytes, headers=headers)
             resp = conn.getresponse()
-            resp.read(4096)
             http_status = resp.status
-            if 200 <= resp.status < 300:
+            if 200 <= http_status < 300:
+                try:
+                    resp.read(4096)
+                except OSError:
+                    pass
                 webhooks.record_delivery(delivery_id, hook['id'], owner, job_id, event_name, 'delivered', http_status, attempt, '', time.time())
-                return
-            last_error = f'HTTP {resp.status}'
+                return True, ''
+            try:
+                resp.read(4096)
+            except OSError:
+                pass
+            last_error = f'HTTP {http_status}'
         except Exception as exc:
             last_error = f'{type(exc).__name__}: {exc}'
         finally:
@@ -281,6 +310,56 @@ def _deliver_one(root, hook, owner, job_id, event_name, payload_bytes):
                 except OSError:
                     pass
     webhooks.record_delivery(delivery_id, hook['id'], owner, job_id, event_name, 'failed', http_status, len(delays), last_error, None)
+    return False, last_error
+
+
+def _terminal_payload_bytes(job, event_name):
+    job_id = job.get('id')
+    payload = {
+        'event': event_name,
+        'timestamp': time.time(),
+        'job': {
+            'id': job_id,
+            'motion_id': job.get('motion_id'),
+            'robot': job.get('robot'),
+            'status': job.get('status'),
+            'done': job.get('done'),
+            'total': job.get('total'),
+            'message': job.get('message'),
+            'export_verified': job.get('export_verified'),
+            'export_reason': job.get('export_reason'),
+            'download': ('download?id=' + job_id) if job.get('export_verified') is True else None,
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+
+
+def deliver_retarget_terminal_sync(root, job, *, hooks=None, delays=(0, 1, 4)):
+    """Synchronously deliver a terminal retarget event; returns (all_ok, delivered_count, last_error)."""
+    status = job.get('status')
+    if status not in TERMINAL_STATUSES:
+        return True, 0, ''
+    owner = job.get('owner')
+    job_id = job.get('id')
+    if not owner or not job_id:
+        return True, 0, ''
+    event_name = 'retarget.' + status
+    if hooks is None:
+        hooks = Webhooks(root).matching(owner, event_name, job_id)
+    if not hooks:
+        return True, 0, ''
+    payload_bytes = _terminal_payload_bytes(job, event_name)
+    all_ok = True
+    delivered = 0
+    last_error = ''
+    for hook in hooks:
+        ok, err = _deliver_one(root, hook, owner, job_id, event_name, payload_bytes, delays=delays)
+        if ok:
+            delivered += 1
+        else:
+            all_ok = False
+            last_error = err
+    return all_ok, delivered, last_error
 
 
 def notify_retarget_terminal(root, job, *, block=False, join_timeout=18.0, hooks=None):
@@ -302,23 +381,7 @@ def notify_retarget_terminal(root, job, *, block=False, join_timeout=18.0, hooks
             hooks = Webhooks(root).matching(owner, event_name, job_id)
         if not hooks:
             return
-        payload = {
-            'event': event_name,
-            'timestamp': time.time(),
-            'job': {
-                'id': job_id,
-                'motion_id': job.get('motion_id'),
-                'robot': job.get('robot'),
-                'status': status,
-                'done': job.get('done'),
-                'total': job.get('total'),
-                'message': job.get('message'),
-                'export_verified': job.get('export_verified'),
-                'export_reason': job.get('export_reason'),
-                'download': ('download?id=' + job_id) if job.get('export_verified') is True else None,
-            },
-        }
-        payload_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        payload_bytes = _terminal_payload_bytes(job, event_name)
         threads = []
         for hook in hooks:
             t = threading.Thread(
@@ -351,7 +414,7 @@ def _format_sse(event, data, event_id=None):
     return ('\n'.join(lines) + '\n\n').encode('utf-8')
 
 
-def stream_retarget_events(handler, queue, user, query):
+def stream_retarget_events(handler, queue, user, query, *, auth_check=None, auth_check_interval=10.0):
     """Stream retarget job progress and completion events over SSE."""
     global _SSE_TOTAL
     raw_ids = [item.strip() for part in query.get('ids', []) for item in part.split(',') if item.strip()]
@@ -428,13 +491,22 @@ def stream_retarget_events(handler, queue, user, query):
 
         # Fetch the initial snapshot before sending 200 headers so DB errors return proper 503 JSON.
         rows, missing = fetch_rows()
+        if auth_check is not None:
+            pre_state = auth_check()
+            if pre_state is False or pre_state == 'revoked':
+                from review_access import Forbidden
+                raise Forbidden('密钥已撤销或账户不可用')
         items = [compact(r) for r in rows]
 
+        handler._response_status = 200
         handler.send_response(200)
         handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
         handler.send_header('Cache-Control', 'no-store')
         handler.send_header('Connection', 'keep-alive')
         handler.send_header('X-Accel-Buffering', 'no')
+        req_id = getattr(handler, '_request_id', None)
+        if req_id:
+            handler.send_header('X-Request-Id', req_id)
         if hasattr(handler, '_send_security_headers'):
             handler._send_security_headers()
         else:
@@ -469,8 +541,18 @@ def stream_retarget_events(handler, queue, user, query):
 
         deadline = time.monotonic() + timeout
         last_keepalive = time.monotonic()
+        last_auth_check = time.monotonic()
+        recheck_every = max(0.05, float(auth_check_interval))
         while time.monotonic() < deadline:
             time.sleep(min(interval, max(0.05, deadline - time.monotonic())))
+            if auth_check is not None and (time.monotonic() - last_auth_check) >= recheck_every:
+                last_auth_check = time.monotonic()
+                state = auth_check()
+                if state is False or state == 'revoked':
+                    seq += 1
+                    handler.wfile.write(_format_sse('revoked', {'reason': 'credentials_revoked'}, seq))
+                    handler.wfile.flush()
+                    return
             rows, missing = fetch_rows()
             items = [compact(r) for r in rows]
             changed = False

@@ -27,19 +27,20 @@ class QuotaExceeded(PermissionError):
     pass
 
 
-def ledger(path):
-    """A separate durable DB: telemetry failures cannot lose quota charges."""
-    path=Path(path).with_name('api_quota.sqlite3');path.parent.mkdir(parents=True,exist_ok=True)
-    try:fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o600)
-    except FileExistsError:pass
-    else:os.close(fd)
-    db=sqlite3.connect(path,timeout=3)
+def _init_api_quota_schema(db):
     db.executescript('''CREATE TABLE IF NOT EXISTS reservations(
       id TEXT PRIMARY KEY,username TEXT NOT NULL,ts REAL NOT NULL,model TEXT,kind TEXT,
       reserved INTEGER NOT NULL,charged INTEGER NOT NULL,state TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS quota_user_ts ON reservations(username,ts);
     ''')
-    return db
+
+
+def ledger(path):
+    """A separate durable DB: telemetry failures cannot lose quota charges."""
+    from g2h.db import ensure_schema, open_db
+    path=Path(path).with_name('api_quota.sqlite3')
+    ensure_schema(path, _init_api_quota_schema, wal=True, timeout=5.0, key='api_quota_v1')
+    return open_db(path, mode='rw', timeout=5.0)
 
 
 def reserve_api(model,kind,amount,path=None):
@@ -113,9 +114,7 @@ def attributed_call(purpose='', provider='', job_id=''):
     finally:current_attribution.reset(token)
 
 
-def connect(path=PATH):
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    db=sqlite3.connect(path,timeout=.5)
+def _init_api_usage_schema(db):
     db.executescript('''
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,ts REAL,model TEXT,kind TEXT,status TEXT,
         input INTEGER,output INTEGER,total INTEGER,known INTEGER);
@@ -128,7 +127,13 @@ def connect(path=PATH):
         tokens INTEGER NOT NULL,kind TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS spend_user_ts ON spend(username,ts);
     ''')
-    return db
+
+
+def connect(path=PATH):
+    from g2h.db import ensure_schema, open_db
+    path=Path(path)
+    ensure_schema(path, _init_api_usage_schema, wal=True, timeout=1.0, key='api_usage_v1', private=False)
+    return open_db(path, mode='rw', timeout=1.0, private=False)
 
 
 def record(model,kind,response=None,status='ok',path=None,event_id=None,ts=None):

@@ -18,7 +18,8 @@ from g2h.harness import Conflict, Store, Harness, Tool, ToolRegistry, OpenAIComp
 from g2h.harness.contracts import RunBusy
 from g2h.motion_assets import MotionArtifactCorrupt, MotionAssets, SavedMotionUnavailable
 from g2h.motion_tools import MotionTools
-from g2h.generation_backend import current_recipe, KIMODO_MODEL, kimodo_readiness, kimodo_edit_readiness
+from g2h.generation_backend import (available_generation_models, current_recipe, KIMODO_MODEL,
+                                    KORA2_MODEL, kimodo_readiness, kimodo_edit_readiness, kora2_readiness)
 
 PROJECT = Path(__file__).resolve().parents[1]
 SCENE_BUDGET = {'max_attempts': 1, 'max_candidates': 1, 'max_cost_usd': 0}
@@ -302,18 +303,22 @@ class HarnessService:
                 'splice_limits': self._splice_limits(),
                 'edit_limits': {'min_frames':12,'max_frames':300,'fps':30,'transition_within_selection':True},
                 'generation_recipe': current_recipe(),
+                'generation_models': available_generation_models(PROJECT),
                 'retarget_enabled': self.legacy is not None and os.environ.get('MOTIONFARM_HARNESS_ENABLE_RETARGET') == '1',
                 'cost_policy': '按配置的单次费用上界预留预算；不会验证或限制供应商最终账单。',
                 'selection': 'half_open_frames', 'source_immutable': True,
                 'cancel_semantics': '停止后续决策并取消局部修复或该场景的角色作业；其他已提交的生成或重定向作业需单独取消。'}
 
     def _generation_enabled(self):
+        model = current_recipe()['model']
+        ready = (kimodo_readiness(PROJECT)['available'] if model == KIMODO_MODEL
+                 else kora2_readiness(PROJECT)['available'] if model == KORA2_MODEL else True)
         return (self.legacy is not None and os.environ.get('MOTIONFARM_HARNESS_ENABLE_GENERATION') == '1'
-                and self._generation_cost() is not None
-                and (current_recipe()['model'] != KIMODO_MODEL or kimodo_readiness(PROJECT)['available']))
+                and self._generation_cost() is not None and ready)
 
     def _scene_enabled(self):
-        return current_recipe()['model'] == KIMODO_MODEL and self._generation_enabled()
+        return (current_recipe()['model'] in (KIMODO_MODEL, KORA2_MODEL)
+                or kora2_readiness(PROJECT)['available']) and self._generation_enabled()
 
     @staticmethod
     def _splice_limits():
@@ -325,9 +330,9 @@ class HarnessService:
 
     @staticmethod
     def _generation_cost():
-        # Local Kimodo inference makes no paid provider call. Existing queue GPU,
+        # Local Kimodo / Kora 2 inference makes no paid provider call. Existing queue GPU,
         # time and account limits still govern its resource use.
-        if current_recipe()['model'] == KIMODO_MODEL:
+        if current_recipe()['model'] in (KIMODO_MODEL, KORA2_MODEL):
             return 0.0
         try:
             value = float(os.environ['MOTIONFARM_HARNESS_GENERATION_MAX_USD'])
@@ -525,20 +530,24 @@ class HarnessService:
                      if 'scene' in args else nullcontext())
             with guard:
                 custom = Custom(self.root)
+                gen_model = args.get('generator_model')
+                prompt_mode = 'native' if (gen_model == KORA2_MODEL and not args['text'].startswith('A person ')) else 'exact_english'
                 try:
                     custom.submit({'request_id': key, 'description': args['text'],
-                        'prompt_mode': 'exact_english', 'n': 1, 'duration': args['duration'],
+                        'prompt_mode': prompt_mode, 'n': 1, 'duration': args['duration'],
                         'original_description': context['task']['goal'],
                         'rewrite_agent': {'name': 'motionfarm-harness'},
+                        **({'generator_model': gen_model} if gen_model else {}),
                         **({'scene':args['scene']} if 'scene' in args else {})}, context['owner'], source='local_agent')
                 except (ValueError, QuotaExceeded) as exc:
                     return {'state': 'failed', 'result': {'code': 'generation_rejected', 'message': str(exc)}}
             return {'state': 'waiting', 'handle': {'kind': 'generate', 'request_id': key},
                     'result': {'message': '已提交动作生成队列；后续先查询该作业。',
-                               'model': current_recipe()['model']}}
+                               'model': gen_model or current_recipe()['model']}}
         registry.register(Tool('generate_motion', '生成一个新动作；仅用于创建任务，需英文提示词及启用现有队列。',
             {'type': 'object', 'properties': {'text': {'type': 'string', 'maxLength': 2000},
-                'duration': {'type': 'integer', 'minimum': 1, 'maximum': 120 if current_recipe()['model'] == KIMODO_MODEL else 12},
+                'duration': {'type': 'integer', 'minimum': 1, 'maximum': 120 if current_recipe()['model'] in (KIMODO_MODEL, KORA2_MODEL) else 12},
+                'generator_model': {'type': 'string', 'maxLength': 64},
                 'scene': {'type':'object', 'additionalProperties':True,
                           'description':'可选 human_interaction_v1，Y-up 米制定向盒、路径、关键帧和关节接触'}},
              'required': ['text', 'duration'], 'additionalProperties': False}, generate,
@@ -665,7 +674,12 @@ class HarnessService:
         from g2h.human_interaction import check
         from MotionFarm import english_surface
         text, duration = value['text'], value['duration']
-        if (not isinstance(text,str) or not text.startswith('A person ') or len(text)>2000
+        gen_model = value.get('generator_model')
+        if gen_model == KORA2_MODEL:
+            if not isinstance(text, str) or not 2 <= len(text.strip()) <= 2000:
+                raise ValueError('动作描述需为 2–2000 个字符')
+            text = text.strip()
+        elif (not isinstance(text,str) or not text.startswith('A person ') or len(text)>2000
                 or not 8<=len(text.split())<=120 or not english_surface(text)):
             raise ValueError('英文原文需以 A person 开头，8–120 词')
         if type(duration) is not int or not 1<=duration<=120:
@@ -673,6 +687,8 @@ class HarnessService:
         check(value['scene'],duration*30)
         self._check_personal_scene_objects(user, value['scene']['objects'], value['scene']['contacts'])
         args = {'text':text,'duration':duration,'scene':value['scene']}
+        if gen_model:
+            args['generator_model'] = gen_model
         action = {'kind':'tool','tool':'generate_motion','arguments':args}
         self._encode_decision(action)
         return action

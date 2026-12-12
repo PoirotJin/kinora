@@ -16,13 +16,16 @@ sys.path[:0] = [str(ROOT), str(HYM)]
 
 def run_batch(args, state=None):
     jobs = json.loads(args.batch.read_text())
-    from g2h.generation_backend import KIMODO_MODEL, validate_spec
+    from g2h.generation_backend import KIMODO_MODEL, KORA2_MODEL, validate_spec
     models = {validate_spec(job['spec']) for job in jobs}
     if len(models) != 1:
         raise ValueError('Do not mix generation backends in one batch')
     if models == {KIMODO_MODEL}:
         from collection_kimodo import run_batch as run_kimodo
         return run_kimodo(args, state)
+    if models == {KORA2_MODEL}:
+        from collection_kora2 import run_batch as run_kora2
+        return run_kora2(args, state)
     if models:
         args.model = next(iter(models))
     state = {} if state is None else state

@@ -102,43 +102,114 @@ def history_snapshot(db, topics, limit):
     return result
 
 
-def motion_info(root, row):
-    number, task, text_id, topic, seed = row
-    result = dict(motion_id=short_id(number), task_id=task, text_id=text_id, topic=topic, seed=seed,
-                  state='not_enqueued', location=None)
-    path = Path(root) / 'topics' / topic / 'index.sqlite3'
-    if not path.exists():
-        return result
-    db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
-    try:
-        state = db.execute('SELECT state,error,spec FROM tasks WHERE id=?', (task,)).fetchone()
-        record = db.execute('SELECT shard,offset,bytes,sha256 FROM records WHERE id=?', (task,)).fetchone()
-        if state:
-            result.update(state=state[0], error=state[1])
-            variant=json.loads(state[2]).get('farm',{}).get('source',{}).get('production_variant')
-            if isinstance(variant,dict):result['production_variant']=variant
-        if record:
-            shard, offset, size, digest = record
-            raw_path = path.parent / ('motions_%06d.pkl' % shard)
-            result['location'] = dict(file=str(raw_path),
-                                      offset=offset, bytes=size, sha256=digest,shard=shard)
-            is_cold = False
-            try:
-                is_cold = db.execute('SELECT 1 FROM cold_shards WHERE number=?', (shard,)).fetchone() is not None
-            except sqlite3.OperationalError:
-                is_cold = False
-            if is_cold or not raw_path.exists():
-                cold_file = archive_path(path.parent, shard)
-                if cold_file.exists():
-                    result['storage_tier']='cold'
-                    result['location'].update(file=str(cold_file),member='motions/'+task+'.pkl')
+def motion_infos(root, rows):
+    """Batch metadata lookup across topics (one topic SQLite open + deduped shard stat per topic)."""
+    rows = list(rows)
+    if not rows:
+        return []
+    results = []
+    by_topic = {}
+    for idx, row in enumerate(rows):
+        number, task, text_id, topic, seed = row
+        results.append(dict(
+            motion_id=short_id(number),
+            task_id=task,
+            text_id=text_id,
+            topic=topic,
+            seed=seed,
+            state='not_enqueued',
+            location=None,
+        ))
+        by_topic.setdefault(topic, []).append((idx, task))
+
+    root_path = Path(root)
+    for topic, entries in by_topic.items():
+        path = root_path / 'topics' / topic / 'index.sqlite3'
+        if not path.exists():
+            continue
+        task_ids = list(dict.fromkeys(task for _, task in entries))
+        tasks_map = {}
+        records_map = {}
+        cold_set = set()
+        db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
+        try:
+            db.execute('BEGIN')
+            for start in range(0, len(task_ids), 500):
+                chunk = task_ids[start:start + 500]
+                placeholders = ','.join('?' for _ in chunk)
+                for tid, state, error, spec in db.execute(
+                    f'SELECT id,state,error,spec FROM tasks WHERE id IN ({placeholders})', chunk
+                ):
+                    tasks_map[tid] = (state, error, spec)
+                for tid, shard, offset, size, digest in db.execute(
+                    f'SELECT id,shard,offset,bytes,sha256 FROM records WHERE id IN ({placeholders})', chunk
+                ):
+                    records_map[tid] = (shard, offset, size, digest)
+            shards = list({rec[0] for rec in records_map.values()})
+            has_cold_table = bool(shards) and (
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cold_shards'").fetchone() is not None
+            )
+            if has_cold_table:
+                for start in range(0, len(shards), 500):
+                    chunk = shards[start:start + 500]
+                    placeholders = ','.join('?' for _ in chunk)
+                    for (shard_num,) in db.execute(
+                        f'SELECT number FROM cold_shards WHERE number IN ({placeholders})', chunk
+                    ):
+                        cold_set.add(shard_num)
+            db.rollback()
+        finally:
+            db.close()
+
+        raw_exists_cache = {}
+        cold_exists_cache = {}
+        topic_dir = path.parent
+        for idx, task in entries:
+            result = results[idx]
+            state = tasks_map.get(task)
+            if state:
+                result.update(state=state[0], error=state[1])
+                variant = json.loads(state[2]).get('farm', {}).get('source', {}).get('production_variant')
+                if isinstance(variant, dict):
+                    result['production_variant'] = variant
+            record = records_map.get(task)
+            if record:
+                shard, offset, size, digest = record
+                raw_path = topic_dir / ('motions_%06d.pkl' % shard)
+                result['location'] = dict(
+                    file=str(raw_path),
+                    offset=offset,
+                    bytes=size,
+                    sha256=digest,
+                    shard=shard,
+                )
+                is_cold = shard in cold_set
+                if not is_cold:
+                    raw_ok = raw_exists_cache.get(shard)
+                    if raw_ok is None:
+                        raw_ok = raw_path.exists()
+                        raw_exists_cache[shard] = raw_ok
                 else:
-                    result['storage_tier']='hot'
-            else:
-                result['storage_tier']='hot'
-    finally:
-        db.close()
-    return result
+                    raw_ok = False
+                if is_cold or not raw_ok:
+                    cold_info = cold_exists_cache.get(shard)
+                    if cold_info is None:
+                        cold_file = archive_path(topic_dir, shard)
+                        cold_info = (cold_file, cold_file.exists())
+                        cold_exists_cache[shard] = cold_info
+                    cold_file, cold_ok = cold_info
+                    if cold_ok:
+                        result['storage_tier'] = 'cold'
+                        result['location'].update(file=str(cold_file), member='motions/' + task + '.pkl')
+                    else:
+                        result['storage_tier'] = 'hot'
+                else:
+                    result['storage_tier'] = 'hot'
+    return results
+
+
+def motion_info(root, row):
+    return motion_infos(root, [row])[0]
 
 
 def lookup_motion(db, root, motion_id):

@@ -25,7 +25,8 @@ def _python_command(*arguments):
         return ["bash", str(wrapper), *arguments]
     return [sys.executable, *arguments]
 from g2h.collection_store import connect, task_id
-from g2h.generation_backend import current_recipe, manifest_recipe, validate_spec, KIMODO_MODEL, KIMODO_MAX_SECONDS
+from g2h.generation_backend import (current_recipe, manifest_recipe, validate_spec,
+                                    KIMODO_MODEL, KIMODO_MAX_SECONDS, KORA2_MODEL, KORA2_MAX_SECONDS)
 from g2h.api_errors import NoRedirect, TemporaryAPIError, http_failure
 
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -274,7 +275,8 @@ def enqueue_manifest(root, manifest, seeds):
         if not isinstance(item["text"], str) or not 1 <= len(item["text"].strip()) <= 4000:
             raise ValueError("Invalid prompt")
         duration = float(item["duration_s"])
-        limit = KIMODO_MAX_SECONDS if recipe["model"] == KIMODO_MODEL else 12
+        limit = (KIMODO_MAX_SECONDS if recipe["model"] == KIMODO_MODEL
+                 else KORA2_MAX_SECONDS if recipe["model"] == KORA2_MODEL else 12)
         if not 1 <= duration <= limit:
             raise ValueError("Duration must be 1..%d seconds" % limit)
         for seed in seeds:

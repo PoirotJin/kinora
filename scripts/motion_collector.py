@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 from g2h.collection_store import CollectionStore, connect, task_id
 from g2h import observability
 from inference_metadata import cache_profile, digest, feature_key, metadata_path, read_metadata
-from g2h.generation_backend import (HY_MODEL, KIMODO_MODEL, current_recipe,
+from g2h.generation_backend import (HY_MODEL, KIMODO_MODEL, KORA2_MODEL, current_recipe,
                                     inference_python, validate_spec)
 
 
@@ -164,6 +164,12 @@ def collect_record(job):
         provenance = {'generator': model, 'text_encoders': ['LLM2Vec-Meta-Llama-3-8B-Instruct'],
                       'model_config_sha256': inference['generation_profile']['config_sha256'],
                       'checkpoint_bytes': inference['generator_checkpoint']['bytes']}
+    elif model == KORA2_MODEL:
+        if inference.get('generator_name') != model or not inference.get('conversion'):
+            raise ValueError('Missing Kora 2 identity or conversion provenance')
+        provenance = {'generator': model, 'text_encoders': ['Qwen3-Embedding-4B'],
+                      'model_config_sha256': inference['generation_profile']['checkpoint']['name'],
+                      'checkpoint_bytes': inference['generator_checkpoint']['bytes']}
     else:
         provenance = {'generator': HY_MODEL, 'text_encoders': ['Qwen3-8B', 'CLIP ViT-L/14'],
                       'model_config_sha256': feature.get('cache_profile', {}).get('config_sha256') or hashlib.sha256((ROOT / 'ckpts/tencent/HY-Motion-1.0/config.yml').read_bytes()).hexdigest(),
@@ -259,7 +265,7 @@ def run(args):
                 env = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2",
                            TOKENIZERS_PARALLELISM="false", HF_HUB_OFFLINE="1")
                 persistent = os.environ.get('MOTIONFARM_INFER_PERSISTENT') == '1' and os.environ.get('MOTIONFARM_GPU_FD')
-                stages = ('run',) if batch_model == KIMODO_MODEL or persistent or os.environ.get('MOTIONFARM_INFER_FUSED') == '1' else ('encode', 'generate')
+                stages = ('run',) if batch_model in (KIMODO_MODEL, KORA2_MODEL) or persistent or os.environ.get('MOTIONFARM_INFER_FUSED') == '1' else ('encode', 'generate')
                 telemetry_source,telemetry_job=observability.record_context(jobs[0]['spec'])
                 from inference_capacity import temporary_space
                 with temporary_space(farm_root, jobs):

@@ -23,7 +23,7 @@ import time
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from g2h.generation_backend import HY_MODEL, KIMODO_MODEL, inference_python, validate_spec
+from g2h.generation_backend import HY_MODEL, KIMODO_MODEL, KORA2_MODEL, inference_python, validate_spec
 
 PROTOCOL = 1
 MAX_PACKET = 16384
@@ -45,9 +45,13 @@ class WorkerDisconnected(RuntimeError):
 
 def private_folder(root, model=HY_MODEL):
     root = Path(root).resolve()
-    if model not in (HY_MODEL, KIMODO_MODEL):
+    if model not in (HY_MODEL, KIMODO_MODEL, KORA2_MODEL):
         raise ValueError('Unsupported worker backend')
-    folder = root / ('review/inference-kimodo' if model == KIMODO_MODEL else 'review/inference')
+    folder = root / (
+        'review/inference-kimodo' if model == KIMODO_MODEL
+        else 'review/inference-kora2' if model == KORA2_MODEL
+        else 'review/inference'
+    )
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = folder.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -353,7 +357,7 @@ def serve(root, runner=None, idle_s=300, backend_model=HY_MODEL):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--farm-root', type=Path, required=True)
-    parser.add_argument('--backend-model', choices=[HY_MODEL, KIMODO_MODEL], default=HY_MODEL)
+    parser.add_argument('--backend-model', choices=[HY_MODEL, KIMODO_MODEL, KORA2_MODEL], default=HY_MODEL)
     args = parser.parse_args()
     idle_s = min(900, max(15, int(os.environ.get('MOTIONFARM_INFER_IDLE_SECONDS', '300'))))
     serve(args.farm_root, idle_s=idle_s, backend_model=args.backend_model)

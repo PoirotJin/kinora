@@ -13,7 +13,8 @@ import threading
 import time
 
 TTL = 8 * 60 * 60
-HASH_LOCK = threading.BoundedSemaphore(1)
+HASH_LOCK = threading.BoundedSemaphore(2)
+HASH_LOCK_TIMEOUT = 0.25
 PROTECTED = 'jfc'
 
 
@@ -22,7 +23,7 @@ class AccountBlocked(Exception):
 
 
 def password_hash(password, salt):
-    if not HASH_LOCK.acquire(timeout=0.05):
+    if not HASH_LOCK.acquire(timeout=HASH_LOCK_TIMEOUT):
         raise PermissionError('登录繁忙，请稍后重试')
     try:
         return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
@@ -204,6 +205,11 @@ class Auth:
             self.audit('session.revoke',actor,username,peer,db=db)
         return {'ok':True,'username':username}
 
+    def is_disabled(self, username):
+        with closing(self.connect()) as db:
+            row = db.execute('SELECT disabled FROM users WHERE username=?', (username,)).fetchone()
+        return bool(row and row[0])
+
     def set_disabled(self, username, disabled, actor='system', peer=''):
         username=validate_username(username)
         if username==PROTECTED:
@@ -215,10 +221,13 @@ class Auth:
             if disabled:
                 db.execute('DELETE FROM sessions WHERE username=?',(username,))
             self.audit('account.disable' if disabled else 'account.enable',actor,username,peer,db=db)
+        result={'ok':True,'username':username,'disabled':bool(disabled)}
         if disabled:
             from review_access import cancel_owner_jobs
-            cancel_owner_jobs(self.path.parent.parent,username)
-        return {'ok':True,'username':username,'disabled':bool(disabled)}
+            pending=cancel_owner_jobs(self.path.parent.parent,username,best_effort=True)
+            if pending:
+                result['queue_cancel_pending']=pending
+        return result
 
     def reset_password(self, username, actor='system', peer=''):
         username=validate_username(username)
@@ -233,7 +242,8 @@ class Auth:
         with closing(self.connect()) as db, db:
             row=db.execute('SELECT 1 FROM users WHERE username=?',(username,)).fetchone()
             if not row: raise ValueError('用户不存在')
-            db.execute('UPDATE users SET salt=?,digest=?,must_change=1,disabled=0 WHERE username=?',
+            # Preserve the account's disabled flag; re-enabling requires explicit enable.
+            db.execute('UPDATE users SET salt=?,digest=?,must_change=1 WHERE username=?',
                        (salt, digest, username))
             db.execute('DELETE FROM sessions WHERE username=?',(username,))
             revoke_password_reset_tokens(db, username)

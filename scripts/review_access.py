@@ -22,20 +22,31 @@ def active_account(root, username):
     return row[0]
 
 
-def cancel_owner_jobs(root,username):
-    """Revoke queued work immediately; an active GPU quantum commits safely first."""
+def cancel_owner_jobs(root,username,*,best_effort=False):
+    """Revoke queued work immediately; an active GPU quantum commits safely first.
+
+    When best_effort=True, a lock timeout or IO error on one queue DB is recorded
+    and remaining queues are still cancelled instead of aborting halfway.
+    """
+    failed=[]
     for name,table,active in (('custom','requests',('queued','preparing','ready','running')),
                               ('motion_edits','jobs',('queued','preparing','ready','running')),
                               ('retarget','jobs',('queued','running','stopping'))):
         path=Path(root)/'review'/name/'jobs.sqlite3'
         if not path.is_file():continue
-        with closing(sqlite3.connect(path,timeout=3)) as db,db:
-            if name in ('custom','motion_edits'):
-                db.execute("UPDATE "+table+" SET cancel=1,status=CASE WHEN status IN ('preparing','running') THEN status ELSE 'cancelled' END,message=?,updated=? WHERE owner=? AND status IN ('queued','preparing','ready','running')",
-                           ('账户已停用；当前小批次完成后停止，已生成结果保留',time.time(),username))
-            else:
-                db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'stopping' END,message=?,updated=? WHERE owner=? AND status IN ('queued','running','stopping')",
-                           ('账户已停用，停止重定向作业',time.time(),username))
+        try:
+            with closing(sqlite3.connect(path,timeout=3)) as db,db:
+                if name in ('custom','motion_edits'):
+                    db.execute("UPDATE "+table+" SET cancel=1,status=CASE WHEN status IN ('preparing','running') THEN status ELSE 'cancelled' END,message=?,updated=? WHERE owner=? AND status IN ('queued','preparing','ready','running')",
+                               ('账户已停用；当前小批次完成后停止，已生成结果保留',time.time(),username))
+                else:
+                    db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'stopping' END,message=?,updated=? WHERE owner=? AND status IN ('queued','running','stopping')",
+                               ('账户已停用，停止重定向作业',time.time(),username))
+        except (OSError,sqlite3.Error):
+            if not best_effort:
+                raise
+            failed.append(name)
+    return failed
 
 PUBLIC_FIELDS=('motion_id','topic','text','state','review','owner','request_id','storage_tier','tags')
 
@@ -43,52 +54,8 @@ PUBLIC_FIELDS=('motion_id','topic','text','state','review','owner','request_id',
 def allowed(user,path,write):
     if user.get('role')=='admin':return True
     if user.get('role')!='user':return False
-    if path in ('/api/harness/capabilities','/api/harness/export','/api/harness/results'):return not write
-    asset = path.removeprefix('/api/harness/personal-assets/')
-    if asset != path:
-        if asset in ('rigs', 'poses', 'objects', 'snapshots'): return True
-        if asset in ('inspect-bvh', 'import-bvh', 'apply-pose'): return write
-        if asset in ('motions', 'history', 'snapshot-source'): return not write
-        return not write and bool(re.fullmatch(r'(?:(?:rigs|poses|objects|snapshots|snapshot-jobs)/[0-9a-f]{32}|objects/[0-9a-f]{32}/mesh|rigs/[0-9a-f]{32}/calibration|snapshots/[0-9a-f]{32}/download)', asset))
-    if path=='/api/harness/robots':return True
-    if re.fullmatch(r'/api/harness/robots/robot_[0-9a-f]{32}/preview',path):return not write
-    if re.fullmatch(r'/api/harness/robots/robot_[0-9a-f]{32}/profiles',path):return True
-    if path=='/api/harness/tasks':return True
-    if path=='/api/harness/video-motion':return True
-    if re.fullmatch(r'/api/harness/video-motion/[0-9a-f]{64}',path):return not write
-    if re.fullmatch(r'/api/harness/tasks/[A-Za-z0-9_-]{1,96}/(?:paired-preview|multi-preview)',path):return not write
-    if path in ('/api/harness/splice','/api/harness/splice-preview','/api/harness/robot-edits','/api/harness/dynamics-validation','/api/harness/scene','/api/harness/paired-scene','/api/harness/multi-scene','/api/harness/object-response'):return write
-    if re.fullmatch(r'/api/harness/robot-edits/[a-f0-9]{32}',path):return not write
-    if re.fullmatch(r'/api/harness/robot-edits/[a-f0-9]{32}/(?:preview|model|download)',path):return not write
-    if re.fullmatch(r'/api/harness/robot-edits/[a-f0-9]{32}/(?:edit|history|import-repair)',path):return write
-    if re.fullmatch(r'/api/harness/tasks/[A-Za-z0-9_-]{1,96}',path):return not write
-    if re.fullmatch(r'/api/harness/tasks/[A-Za-z0-9_-]{1,96}/(feedback|advance|cancel|accept|import-patch|repair|repair-status|scene-status|scene-resume)',path):return write
-    if re.fullmatch(r'/api/harness/motions/[A-Za-z0-9_-]{1,96}/(?:preview|download)',path):return not write
-    if re.fullmatch('/api/motions/m[0-9a-z]{8,}/review',path):return write
-    if re.fullmatch('/api/motions/m[0-9a-z]{8,}/remove',path):return write
-    if re.fullmatch('/api/motions/m[0-9a-z]{8,}/presence',path):return True
-    if path in ('/api/library/collections','/api/library/saved-searches'):return True
-    if path=='/api/library/export':return not write
-    if path in ('/api/library/search','/api/library/find','/api/library/aliases'):return not write
-    if path in ('/api/research/report','/api/research/retarget','/api/research/preview','/api/research/assessment','/api/research/active-queue'):return not write
-    if path=='/api/research/calibration':return True
-    if re.fullmatch('/api/motions/m[0-9a-z]{8,}/review-history',path):return not write
-    if path=='/api/personal/presets':return True
-    if path=='/api/personal/motions':return not write
-    if path=='/api/tags':return not write
-    if re.fullmatch('/api/motions/m[0-9a-z]{8,}/tags',path):return True
-    if path=='/api/gadget/keys':return True
-    if path=='/api/gadget/keys/revoke':return write
-    if path=='/api/retarget':return True
-    if path in ('/api/retarget/model','/api/retarget/mesh-data','/api/retarget/mesh-preview'):return not write
-    if path=='/api/retarget/cancel':return write
-    if path in ('/api/retarget/preview','/api/retarget/download','/api/retarget/repair-download'):return not write
-    if path=='/api/rewrite/models':return not write
-    if path=='/api/custom':return True
-    if path=='/api/custom/cancel':return write
-    if path=='/api/custom/results':return not write
-    if not write and path in ('/api/topics','/api/motions'):return True
-    return not write and bool(re.fullmatch(r'/api/motions/(?:m[0-9a-z]{8,}|ma_[0-9a-f]{32})(/preview(?:\.bin)?|/thumbnail)?',path))
+    from review_routes import user_route_allowed
+    return user_route_allowed(path,write)
 
 
 def private_file(path):
@@ -185,11 +152,19 @@ def backfill_custom_owners(root):
     claimed=[]
     with closing(sqlite3.connect(catalog.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
         for key,owner,seed,n in rows:
+            if not owner:
+                continue
             for number, in db.execute('SELECT number FROM motion_links WHERE topic=? AND seed>=? AND seed<?',
                                       ('custom',seed,seed+n)).fetchall():
                 claimed.append((short_id(number),owner,key))
-    for mid,owner,key in claimed:
-        claim_owners(root,[mid],owner,key,'custom')
+    if not claimed:
+        return
+    path=private_file(root/'review/reviews.sqlite3')
+    now=time.time()
+    with closing(sqlite3.connect(path,timeout=5)) as db, db:
+        setup(db)
+        db.executemany('INSERT OR IGNORE INTO motion_owners VALUES(?,?,?,?,?)',
+                       [(mid,owner,key,'custom',now) for mid,owner,key in claimed])
 
 
 def public_motion(info, admin=False):

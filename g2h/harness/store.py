@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import time
 
+from g2h.db import ensure_schema, open_db
 from .contracts import (BudgetExceeded, Conflict, HarnessError, LeaseLost, RunBusy, TERMINAL_TASKS,
                         budget, digest, encode, identifier, new_id, requirements, selection, text)
 
@@ -25,96 +26,108 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.is_symlink():
             raise HarnessError('Harness database must not be a symbolic link')
-        try:
-            self.path.touch(mode=0o600, exist_ok=False)
-        except FileExistsError:
-            pass
-        self.path.chmod(0o600)
-        with self._db() as db:
-            if db.execute('PRAGMA user_version').fetchone()[0] >= self.SCHEMA_VERSION:
-                return
-            db.executescript('''
-              BEGIN IMMEDIATE;
-              CREATE TABLE IF NOT EXISTS tasks(
-                id TEXT PRIMARY KEY, owner TEXT NOT NULL, request_id TEXT NOT NULL,
-                request_hash TEXT NOT NULL, goal TEXT NOT NULL, requirements TEXT NOT NULL,
-                source_motion_id TEXT, current_motion_id TEXT, selection TEXT, budget TEXT NOT NULL,
-                status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
-                attempts INTEGER NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0,
-                reserved_cost REAL NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
-                UNIQUE(owner,request_id));
-              CREATE INDEX IF NOT EXISTS task_owner ON tasks(owner,updated);
-              CREATE TABLE IF NOT EXISTS paired_scenes(
-                first_task TEXT PRIMARY KEY REFERENCES tasks(id),
-                second_task TEXT UNIQUE NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL);
-              CREATE TABLE IF NOT EXISTS scene_groups(
-                group_task TEXT NOT NULL REFERENCES tasks(id),
-                actor_index INTEGER NOT NULL,
-                actor_task TEXT NOT NULL REFERENCES tasks(id),
-                meta TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY(group_task, actor_index));
-              CREATE TABLE IF NOT EXISTS runs(
-                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-                status TEXT NOT NULL, lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0,
-                lease_until REAL NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
-                decision_owner TEXT);
-              CREATE INDEX IF NOT EXISTS task_runs ON runs(task_id,created);
-              CREATE TABLE IF NOT EXISTS operations(
-                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-                run_id TEXT NOT NULL REFERENCES runs(id), tool TEXT NOT NULL,
-                arguments TEXT NOT NULL, arguments_hash TEXT NOT NULL,
-                task_revision INTEGER NOT NULL, side_effect INTEGER NOT NULL,
-                status TEXT NOT NULL, handle TEXT, result TEXT, max_cost REAL NOT NULL,
-                created REAL NOT NULL, updated REAL NOT NULL);
-              CREATE INDEX IF NOT EXISTS task_operations ON operations(task_id,created);
-              CREATE TABLE IF NOT EXISTS candidates(
-                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-                operation_id TEXT REFERENCES operations(id), motion_id TEXT NOT NULL,
-                parent_id TEXT, metadata TEXT NOT NULL, status TEXT NOT NULL,
-                created REAL NOT NULL, UNIQUE(task_id,operation_id,motion_id));
-              CREATE INDEX IF NOT EXISTS candidate_motion ON candidates(motion_id);
-              CREATE TABLE IF NOT EXISTS evidence(
-                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-                operation_id TEXT REFERENCES operations(id), candidate_id TEXT REFERENCES candidates(id),
-                kind TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL);
-              CREATE TABLE IF NOT EXISTS events(
-                sequence INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id),
-                kind TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL);
-            ''')
-            if db.execute('PRAGMA user_version').fetchone()[0] >= self.SCHEMA_VERSION:
-                return
-            columns = {row['name'] for row in db.execute('PRAGMA table_info(runs)')}
-            if 'decision_owner' not in columns:
-                db.execute('ALTER TABLE runs ADD COLUMN decision_owner TEXT')
-            columns = {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}
-            if 'current_motion_id' not in columns:
-                db.execute('ALTER TABLE tasks ADD COLUMN current_motion_id TEXT')
-            # An older migration could create the column and stop before writing any values.
-            # Restore the last explicit acceptance, with the source as the default.
-            for task in db.execute('SELECT id,source_motion_id FROM tasks WHERE current_motion_id IS NULL'):
-                event = db.execute("SELECT body FROM events WHERE task_id=? AND kind='candidate_accepted_by_user' ORDER BY sequence DESC LIMIT 1", (task['id'],)).fetchone()
-                candidate = None
-                if event:
-                    cid = json.loads(event['body']).get('candidate_id')
-                    candidate = db.execute('SELECT motion_id FROM candidates WHERE task_id=? AND id=?', (task['id'], cid)).fetchone()
-                current = candidate['motion_id'] if candidate else task['source_motion_id']
-                if current is not None:
-                    db.execute('UPDATE tasks SET current_motion_id=? WHERE id=?', (current, task['id']))
-            db.execute(f'PRAGMA user_version={self.SCHEMA_VERSION}')
+        ensure_schema(
+            self.path,
+            self._init_schema,
+            wal=True,
+            timeout=5.0,
+            foreign_keys=True,
+            row_factory=sqlite3.Row,
+            key=f'harness_store_v{self.SCHEMA_VERSION}',
+            expected_user_version=self.SCHEMA_VERSION,
+        )
+
+    def _init_schema(self, db):
+        if db.execute('PRAGMA user_version').fetchone()[0] >= self.SCHEMA_VERSION:
+            return
+        db.executescript('''
+          BEGIN IMMEDIATE;
+          CREATE TABLE IF NOT EXISTS tasks(
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, request_id TEXT NOT NULL,
+            request_hash TEXT NOT NULL, goal TEXT NOT NULL, requirements TEXT NOT NULL,
+            source_motion_id TEXT, current_motion_id TEXT, selection TEXT, budget TEXT NOT NULL,
+            status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+            attempts INTEGER NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0,
+            reserved_cost REAL NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+            UNIQUE(owner,request_id));
+          CREATE INDEX IF NOT EXISTS task_owner ON tasks(owner,updated);
+          CREATE TABLE IF NOT EXISTS paired_scenes(
+            first_task TEXT PRIMARY KEY REFERENCES tasks(id),
+            second_task TEXT UNIQUE NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS scene_groups(
+            group_task TEXT NOT NULL REFERENCES tasks(id),
+            actor_index INTEGER NOT NULL,
+            actor_task TEXT NOT NULL REFERENCES tasks(id),
+            meta TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY(group_task, actor_index));
+          CREATE TABLE IF NOT EXISTS runs(
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+            status TEXT NOT NULL, lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0,
+            lease_until REAL NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+            decision_owner TEXT);
+          CREATE INDEX IF NOT EXISTS task_runs ON runs(task_id,created);
+          CREATE TABLE IF NOT EXISTS operations(
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+            run_id TEXT NOT NULL REFERENCES runs(id), tool TEXT NOT NULL,
+            arguments TEXT NOT NULL, arguments_hash TEXT NOT NULL,
+            task_revision INTEGER NOT NULL, side_effect INTEGER NOT NULL,
+            status TEXT NOT NULL, handle TEXT, result TEXT, max_cost REAL NOT NULL,
+            created REAL NOT NULL, updated REAL NOT NULL);
+          CREATE INDEX IF NOT EXISTS task_operations ON operations(task_id,created);
+          CREATE TABLE IF NOT EXISTS candidates(
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+            operation_id TEXT REFERENCES operations(id), motion_id TEXT NOT NULL,
+            parent_id TEXT, metadata TEXT NOT NULL, status TEXT NOT NULL,
+            created REAL NOT NULL, UNIQUE(task_id,operation_id,motion_id));
+          CREATE INDEX IF NOT EXISTS candidate_motion ON candidates(motion_id);
+          CREATE TABLE IF NOT EXISTS evidence(
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+            operation_id TEXT REFERENCES operations(id), candidate_id TEXT REFERENCES candidates(id),
+            kind TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL);
+          CREATE TABLE IF NOT EXISTS events(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id),
+            kind TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL);
+        ''')
+        if db.execute('PRAGMA user_version').fetchone()[0] >= self.SCHEMA_VERSION:
+            return
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(runs)')}
+        if 'decision_owner' not in columns:
+            db.execute('ALTER TABLE runs ADD COLUMN decision_owner TEXT')
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}
+        if 'current_motion_id' not in columns:
+            db.execute('ALTER TABLE tasks ADD COLUMN current_motion_id TEXT')
+        # An older migration could create the column and stop before writing any values.
+        # Restore the last explicit acceptance, with the source as the default.
+        for task in db.execute('SELECT id,source_motion_id FROM tasks WHERE current_motion_id IS NULL'):
+            event = db.execute("SELECT body FROM events WHERE task_id=? AND kind='candidate_accepted_by_user' ORDER BY sequence DESC LIMIT 1", (task['id'],)).fetchone()
+            candidate = None
+            if event:
+                cid = json.loads(event['body']).get('candidate_id')
+                candidate = db.execute('SELECT motion_id FROM candidates WHERE task_id=? AND id=?', (task['id'], cid)).fetchone()
+            current = candidate['motion_id'] if candidate else task['source_motion_id']
+            if current is not None:
+                db.execute('UPDATE tasks SET current_motion_id=? WHERE id=?', (current, task['id']))
+        db.execute(f'PRAGMA user_version={self.SCHEMA_VERSION}')
+        db.commit()
 
     @contextmanager
     def _db(self, write=False):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA foreign_keys=ON')
-        db.execute('PRAGMA busy_timeout=5000')
+        db = open_db(
+            self.path,
+            mode='rw',
+            timeout=5.0,
+            row_factory=sqlite3.Row,
+            foreign_keys=True,
+        )
         try:
             if write:
                 db.execute('BEGIN IMMEDIATE')
             yield db
-            db.commit()
+            if write or db.in_transaction:
+                db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
         finally:
             db.close()
