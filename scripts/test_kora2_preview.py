@@ -77,6 +77,31 @@ class Kora2BackendTests(unittest.TestCase):
         self.assertEqual(arrays['smpl_poses'].shape, (frames, 156))
         self.assertEqual(meta['version'], KORA2_ADAPTER)
         self.assertEqual(meta['source_skeleton'], 'kora2_human52')
+        self.assertEqual(meta['post_smooth'], 'savgol-7-3')
+
+    def test_savgol_smoothing_suppresses_high_freq_jitter(self):
+        rest, parents = load_human_rig()
+        frames = 90
+        t = np.arange(frames, dtype=np.float64)
+        transl = np.zeros((frames, 3), dtype=np.float64)
+        transl[:, 1] = 0.92 + 0.015 * ((-1.0) ** t)  # 15 Hz alternating frame jitter
+        transl[:, 2] = np.linspace(0.0, 2.0, frames)
+        rot6d = np.zeros((frames, 22, 6), dtype=np.float64)
+        rot6d[..., 0] = 1.0
+        rot6d[..., 4] = 1.0
+
+        raw_arr, _ = to_kinora_arrays(transl, rot6d, rest, parents, fps=30, post_smooth=None)
+        sm_arr, meta = to_kinora_arrays(transl, rot6d, rest, parents, fps=30, post_smooth='savgol-7-3')
+        self.assertEqual(meta['post_smooth'], 'savgol-7-3')
+
+        def jerk(arr):
+            pts = (arr['native_keypoints3d'] + arr['native_transl'][:, None, :])[:, :22, :]
+            d3 = pts[3:] - 3 * pts[2:-1] + 3 * pts[1:-2] - pts[:-3]
+            return float(np.linalg.norm(d3, axis=-1).mean() * 1000.0)
+
+        self.assertLess(jerk(sm_arr), jerk(raw_arr) * 0.25)
+        # Preserve overall walking displacement
+        self.assertAlmostEqual(float(sm_arr['native_transl'][-1, 2] - sm_arr['native_transl'][0, 2]), 2.0, delta=0.05)
 
     def test_scene_box_conversion_and_se2_transform(self):
         scene = {

@@ -14,6 +14,18 @@ KORA2_ADAPTER = 'kora2-human52-native-v1'
 KORA2_MAX_SECONDS = 120
 KORA2_RECIPE = {
     'model': KORA2_MODEL,
+    'cfg_scale': 4.0,
+    'cfg_tau_min': 0.15,
+    'cfg_tau_max': 0.80,
+    'cfg_rescale_phi': 0.65,
+    'flow_steps': 24,
+    'sbf_polish_steps': 8,
+    'sobolev_white_mix': 0.0,
+    'post_smooth': 'savgol-7-3',
+    'adapter_version': KORA2_ADAPTER,
+}
+_KORA2_LEGACY_RECIPE = {
+    'model': KORA2_MODEL,
     'cfg_scale': 5.0,
     'cfg_tau_min': 0.05,
     'cfg_tau_max': 0.95,
@@ -22,6 +34,7 @@ KORA2_RECIPE = {
     'sbf_polish_steps': 8,
     'adapter_version': KORA2_ADAPTER,
 }
+_KORA2_RECIPES = (KORA2_RECIPE, _KORA2_LEGACY_RECIPE)
 SUPPORTED_MODELS = (HY_MODEL, KIMODO_MODEL, KORA2_MODEL)
 REPRESENTATION = 'human_smplh_y_up_v1'
 EDIT_VALIDATION_FILES = ('g2h/kimodo_edit.py', 'g2h/kimodo_bridge.py', 'g2h/kimodo_gait.py', 'scripts/collection_kimodo.py')
@@ -60,7 +73,7 @@ def manifest_recipe(data):
                       'diffusion_steps': 100, 'post_processing': True,
                       'adapter_version': KIMODO_ADAPTER}:
             raise ValueError('Unsupported Kimodo generation recipe version')
-    elif recipe != KORA2_RECIPE:
+    elif recipe not in _KORA2_RECIPES:
         raise ValueError('Unsupported Kora 2 generation recipe version')
     return dict(recipe)
 
@@ -90,8 +103,11 @@ def validate_spec(spec):
         if any(spec.get(k) != v for k, v in expected.items()):
             raise ValueError('Incomplete or changed Kimodo recipe')
     elif model == KORA2_MODEL:
-        expected = {k: v for k, v in KORA2_RECIPE.items() if k != 'cfg_scale'}
-        if any(spec.get(k) != v for k, v in expected.items()):
+        matched = any(
+            all(spec.get(k) == v for k, v in rec.items() if k != 'cfg_scale')
+            for rec in _KORA2_RECIPES
+        )
+        if not matched:
             raise ValueError('Incomplete or changed Kora 2 recipe')
     if 'segments' in spec:
         # Planned per-segment prompts are a Kimodo multiprompt feature only.

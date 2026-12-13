@@ -9,6 +9,7 @@ import math
 from typing import Any
 
 import numpy as np
+from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation
 
 from g2h.kimodo_adapter import fk, target_tpose_offsets
@@ -36,6 +37,23 @@ def rot6d_to_matrix_np(rot6d: np.ndarray) -> np.ndarray:
     return np.stack((b1, b2, b3), axis=-1)
 
 
+def smooth_motion_savgol(
+    transl: np.ndarray,
+    body_rot6d: np.ndarray,
+    *,
+    window: int = 7,
+    polyorder: int = 3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Zero-phase Savitzky-Golay smoothing on transl + 6D body rotations (preserves amplitude & phase)."""
+    frames = int(transl.shape[0])
+    win = int(window)
+    if win < 5 or win % 2 == 0 or frames < win or polyorder >= win:
+        return transl, body_rot6d
+    tr_s = savgol_filter(transl, window_length=win, polyorder=int(polyorder), axis=0, mode='interp')
+    r6_s = savgol_filter(body_rot6d, window_length=win, polyorder=int(polyorder), axis=0, mode='interp')
+    return tr_s, r6_s
+
+
 def to_kinora_arrays(
     transl: np.ndarray,
     body_rot6d: np.ndarray,
@@ -45,6 +63,7 @@ def to_kinora_arrays(
     fps: int = 30,
     hand_rot6d: np.ndarray | None = None,
     preserve_root: bool = False,
+    post_smooth: str | None = 'savgol-7-3',
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Convert Kora 2 (transl [T,3], body_rot6d [T,22,6]) to Kinora's canonical 11 .npz arrays."""
     tr = np.asarray(transl, dtype=np.float64)
@@ -61,6 +80,11 @@ def to_kinora_arrays(
     if parents_arr.shape != (HUMAN52_JOINTS,):
         raise ValueError('Expected the farm SMPL-H 52-joint rig')
     target_tpose_offsets(rest)
+
+    applied_smooth = 'none'
+    if post_smooth == 'savgol-7-3' and frames >= 7:
+        tr, r6 = smooth_motion_savgol(tr, r6, window=7, polyorder=3)
+        applied_smooth = 'savgol-7-3'
 
     local = np.broadcast_to(np.eye(3, dtype=np.float64), (frames, HUMAN52_JOINTS, 3, 3)).copy()
     local[:, :BODY_JOINTS] = rot6d_to_matrix_np(r6)
@@ -105,6 +129,7 @@ def to_kinora_arrays(
         'method': 'native_human52_direct_fk',
         'vertical_shift_m': float(vertical_shift),
         'root_xz_scaled': False,
+        'post_smooth': applied_smooth,
         'finger_motion': 'hand_head' if hand_rot6d is not None else 'fixed_identity_unverified',
         'dynamics_verified': False,
     }

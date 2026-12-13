@@ -179,14 +179,16 @@ def _generate_long_motion(
                 scene_boxes_mask=sm,
                 scene_status=ss,
                 attention_mode=attn_mode,
-                num_steps=int(spec.get('flow_steps', 16)),
-                cfg_scale=float(spec.get('cfg_scale', 5.0)),
-                cfg_tau_min=float(spec.get('cfg_tau_min', 0.05)),
-                cfg_tau_max=float(spec.get('cfg_tau_max', 0.95)),
-                cfg_rescale_phi=float(spec.get('cfg_rescale_phi', 0.45)),
+                num_steps=int(spec.get('flow_steps', 24)),
+                cfg_scale=float(spec.get('cfg_scale', 4.0)),
+                cfg_tau_min=float(spec.get('cfg_tau_min', 0.15)),
+                cfg_tau_max=float(spec.get('cfg_tau_max', 0.80)),
+                cfg_rescale_phi=float(spec.get('cfg_rescale_phi', 0.65)),
                 sobolev_noise_scale=0.5,
+                sobolev_white_mix=float(spec.get('sobolev_white_mix', 0.0)),
                 sobolev_gate_kappa=2.5,
                 use_self_cond=True,
+                per_branch_self_cond=True,
                 sbf_projector=sbf,
                 sbf_context=sbf_ctx,
                 generator=gen,
@@ -385,7 +387,13 @@ def run_batch(args, state=None):
         timings['generate_seconds'] += time.monotonic() - begin
 
         arrays, conversion = to_kinora_arrays(
-            tr_np, r6_np, rest, parents, fps=30, preserve_root=(scene is not None)
+            tr_np,
+            r6_np,
+            rest,
+            parents,
+            fps=30,
+            preserve_root=(scene is not None),
+            post_smooth=spec.get('post_smooth', 'savgol-7-3'),
         )
         if len(arrays['native_transl']) != target_frames:
             raise ValueError('Kora 2 returned the wrong frame count')

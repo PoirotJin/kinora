@@ -86,7 +86,14 @@ def main() -> int:
             foot_min = float(pts[:, (7, 8, 10, 11), 1].min())
             if foot_min < -0.05 or not np.isfinite(pts).all():
                 raise ValueError(f'{job["id"]} invalid foot height {foot_min:.4f}')
-            print(f'SMOKE_OK {job["id"]}: frames={expected_frames}, foot_min_y={foot_min:.4f}m', flush=True)
+            body = pts[:, :22, :]
+            d3 = body[3:] - 3 * body[2:-1] + 3 * body[1:-2] - body[:-3]
+            jerk_mm = float(np.linalg.norm(d3, axis=-1).mean() * 1000.0)
+            vel = np.diff(body, axis=0) * 30.0
+            fft = np.abs(np.fft.rfft(vel, axis=0)) ** 2
+            freqs = np.fft.rfftfreq(len(vel), 1.0 / 30.0)
+            hf_pct = float(fft[freqs >= 6.0].sum() / max(fft.sum(), 1e-12) * 100.0)
+            print(f'SMOKE_OK {job["id"]}: frames={expected_frames}, foot_min_y={foot_min:.4f}m, jerk={jerk_mm:.2f}mm/f3, HF>=6Hz={hf_pct:.2f}%', flush=True)
 
     receipt = {
         'model': KORA2_MODEL,
