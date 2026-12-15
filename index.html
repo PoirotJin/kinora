@@ -159,7 +159,7 @@ python3 motionfarm-gadget/motionfarm.py info</code></pre>
           <div class="verify">
             <div><h4>MACOS</h4><p><code>shasum -a 256 kinora_*.dmg</code></p></div>
             <div><h4>LINUX</h4><p><code>sha256sum kinora_*.deb</code></p></div>
-            <div><h4>NOTE</h4><p>Installers are not yet macOS-notarized; verify SHA-256 before launching (right-click → Open on first launch).</p></div>
+            <div><h4>NOTE</h4><p>macOS installers are ad-hoc signed and not Apple-notarized. Verify against <code>SHA256SUMS.txt</code> from the same release. If macOS only reports an unverified developer, confirm the source and follow <a href="https://support.apple.com/en-us/102445">Apple’s first-launch guide</a> (System Settings → Privacy &amp; Security → Open Anyway). Do not proceed if macOS reports the app is damaged or malware.</p></div>
           </div>
         </div>
       </details>
