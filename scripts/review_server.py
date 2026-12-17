@@ -203,6 +203,8 @@ class Store:
             setup_research(db)
             from review_collections import setup as setup_collections
             setup_collections(db)
+            from public_collections import setup as setup_public_collections
+            setup_public_collections(db)
             from personal_snapshot_jobs import setup as setup_snapshot_jobs
             setup_snapshot_jobs(db)
         try: backfill_custom_owners(self.root)
@@ -698,6 +700,50 @@ class Handler(BaseHTTPRequestHandler):
                 except (CollectionMembershipChanged, CollectionMissing) as exc:
                     return self.send(409,{'error':str(exc)})
                 return self.send(200,result)
+            if path=='/api/library/public-collections':
+                from public_collections import PublicCollectionMissing, get_collection, list_collections, mutate
+                query = parse_qs(parsed.query)
+                try:
+                    if write:
+                        result = mutate(self.server.store, self.server.retarget, user, self.body())
+                    elif query.get('id', [''])[0]:
+                        result = get_collection(self.server.store, user, query)
+                    else:
+                        result = list_collections(self.server.store, user, query)
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                return self.send(200, result)
+            if path=='/api/library/public-collections/preview.bin' and not write:
+                from public_collections import PublicCollectionMissing, preview_source
+                try:
+                    wire = preview_source(self.server.store, user, parse_qs(parsed.query))
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                return self.send(200, wire, 'application/octet-stream')
+            if path=='/api/library/public-collections/retarget-preview' and not write:
+                from public_collections import PublicCollectionMissing, preview_retarget
+                from review_retarget import MeshPreviewUnavailable
+                try:
+                    data = preview_retarget(self.server.store, self.server.retarget, user, parse_qs(parsed.query))
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                except MeshPreviewUnavailable as exc:
+                    return self.send(503, {'error': str(exc)})
+                return self.send(200, data)
+            if path=='/api/library/public-collections/download' and not write:
+                from public_collections import PublicCollectionMissing, download_single
+                try:
+                    raw, filename = download_single(self.server.store, self.server.retarget, user, parse_qs(parsed.query))
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                return self.send(200, raw, 'application/octet-stream', attachment=filename)
+            if path=='/api/library/public-collections/batch-download' and not write:
+                from public_collections import PublicCollectionMissing, batch_download
+                try:
+                    raw, filename = batch_download(self.server.store, self.server.retarget, user, parse_qs(parsed.query))
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                return self.send(200, raw, 'application/zip', attachment=filename)
             if path=='/api/library/aliases':
                 from review_collections import aliases
                 return self.send(200,aliases(self.server.store,user,self.body() if write else None,parse_qs(parsed.query)))
