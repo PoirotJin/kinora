@@ -165,6 +165,9 @@ def _request_once(root, batch, gpu_fd, timeout_s, cancelled):
 
 def request_batch(root, batch, gpu_fd, timeout_s=1800, cancelled=lambda: False, *, retry_unfinished=True):
     """Retry one lost worker within the original deadline; never retry model errors."""
+    from g2h.inference_gateway import gateway_enabled, run_batch_via_gateway
+    if gateway_enabled():
+        return run_batch_via_gateway(batch, timeout_s=timeout_s, cancelled=cancelled)
     deadline = time.monotonic() + min(1800, max(1, int(timeout_s)))
     for attempt in range(2):
         remaining = math.ceil(deadline - time.monotonic())

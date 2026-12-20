@@ -39,5 +39,8 @@ def _load_external_runner():
 
 
 def run_batch(args, state):
+    from g2h.inference_gateway import gateway_enabled, run_batch_via_gateway
+    if gateway_enabled():
+        return run_batch_via_gateway(args.batch)
     runner = _load_external_runner()
     return runner(args, state)

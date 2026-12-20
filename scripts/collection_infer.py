@@ -15,6 +15,9 @@ sys.path[:0] = [str(ROOT), str(HYM)]
 
 
 def run_batch(args, state=None):
+    from g2h.inference_gateway import gateway_enabled, run_batch_via_gateway
+    if gateway_enabled():
+        return run_batch_via_gateway(args.batch)
     jobs = json.loads(args.batch.read_text())
     from g2h.generation_backend import KIMODO_MODEL, KORA2_MODEL, validate_spec
     models = {validate_spec(job['spec']) for job in jobs}

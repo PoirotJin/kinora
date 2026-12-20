@@ -150,6 +150,9 @@ def inference_python(root, model):
 
 def kora2_readiness(root):
     """A successful offline smoke run admits the exact installed Kora 2 asset files."""
+    from .inference_gateway import gateway_enabled, model_readiness
+    if gateway_enabled():
+        return model_readiness(KORA2_MODEL)
     paths = kora2_paths(root)
     try:
         receipt = json.loads(paths['ready'].read_text())
@@ -227,6 +230,9 @@ def available_generation_models(root):
 
 def kimodo_readiness(root):
     """A successful offline smoke run admits the exact installed asset files."""
+    from .inference_gateway import gateway_enabled, model_readiness
+    if gateway_enabled():
+        return model_readiness(KIMODO_MODEL)
     paths = kimodo_paths(root)
     try:
         receipt = json.loads((Path(root) / 'ckpts/kimodo/ready.json').read_text())
@@ -253,6 +259,9 @@ def kimodo_readiness(root):
 
 
 def kimodo_edit_readiness(root):
+    from .inference_gateway import gateway_enabled, model_readiness
+    if gateway_enabled():
+        return bool(model_readiness(KIMODO_MODEL, require_edit=True).get('available'))
     if not kimodo_readiness(root)['available']:
         return False
     try:
