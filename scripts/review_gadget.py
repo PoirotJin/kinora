@@ -399,6 +399,212 @@ def handle_api(handler,parsed,write):
         return handler.send(202,queue.submit(value,user,store,reuse_prior_parameters=True))
     if name=='cancel' and write:return handler.send(202,queue.cancel(handler.body().get('id'),user))
     if name=='download' and not write:return handler.download(queue.result(key,user,'result.npz',require_dynamic=True))
+    if name=='public_collections' and not write:
+        from public_collections import PublicCollectionMissing, get_collection, list_collections
+        try:
+            res = get_collection(handler.server.store, user, query) if query.get('id', [''])[0] else list_collections(handler.server.store, user, query)
+        except PublicCollectionMissing as exc:
+            return handler.send(404, {'error': str(exc)})
+        return handler.send(200, res)
+    if name=='public_search' and not write:
+        from public_collections import semantic_search
+        return handler.send(200, semantic_search(handler.server.store, user, query))
+    if name in ('motion_digest', 'motion_verdict') and not write:
+        from public_collections import PublicCollectionMissing
+        from motion_digest import compute_digest
+        from motion_verdict import compute_verdict
+        try:
+            res = compute_digest(handler.server.store, queue, user, query) if name=='motion_digest' else compute_verdict(handler.server.store, queue, user, query)
+        except PublicCollectionMissing as exc:
+            return handler.send(404, {'error': str(exc)})
+        return handler.send(200, res)
+    if name=='artifact_revisions' and not write:
+        from artifact_revisions import list_revisions
+        art_id = (query.get('artifact_id', [''])[0] or '').strip()
+        if not art_id:
+            cid = (query.get('collection_id', [''])[0] or '').strip()
+            iid = (query.get('item_id', [''])[0] or '').strip()
+            robot = (query.get('robot', [''])[0] or '').strip()
+            if cid and iid and robot:
+                art_id = f'public:{cid}:{iid}:{robot}'
+        if not art_id:
+            raise ValueError('必须提供 artifact_id 或 collection_id + item_id + robot')
+        with closing(handler.server.store.reviews()) as db:
+            return handler.send(200, list_revisions(db, art_id))
+    if name=='motion_repair' and write:
+        from artifact_revisions import RevisionConflict
+        from motion_repair import repair_public_artifact
+        from public_collections import PublicCollectionMissing
+        try:
+            return handler.send(200, repair_public_artifact(handler.server.store, queue, user, handler.body(limit=16*1024)))
+        except PublicCollectionMissing as exc:
+            return handler.send(404, {'error': str(exc)})
+        except RevisionConflict as exc:
+            return handler.send(409, {'error': str(exc)})
+    if name=='compile_motion_intent' and write:
+        from motion_backend_compiler import compile_motion_intent
+        body = handler.body(limit=16*1024)
+        src = body.get('intent') if isinstance(body.get('intent'), dict) else str(body.get('text') or '')
+        res = compile_motion_intent(
+            src,
+            backend=str(body.get('backend') or 'auto'),
+            project_root=Path(__file__).resolve().parents[1],
+            allow_hosted_llm=body.get('allow_hosted_llm', False),
+            intended_use=body.get('intended_use'),
+            target_robots=body.get('target_robots'),
+            duration_s=float(body.get('duration_s') or 8.0),
+            seed=int(body.get('seed') if body.get('seed') is not None else 42),
+        )
+        return handler.send(200 if res.get('ok') else 422, res | {'llm_usage': {'calls': 0, 'tokens': 0}})
+    if name=='generate_motion_v2' and write:
+        from motion_backend_compiler import compile_motion_intent
+        body = handler.body(limit=16*1024)
+        src = body.get('intent') if isinstance(body.get('intent'), dict) else str(body.get('text') or '')
+        plan = compile_motion_intent(
+            src,
+            backend=str(body.get('backend') or 'auto'),
+            project_root=Path(__file__).resolve().parents[1],
+            allow_hosted_llm=body.get('allow_hosted_llm', False),
+            intended_use=body.get('intended_use'),
+            target_robots=body.get('target_robots'),
+            duration_s=float(body.get('duration_s') or 8.0),
+            seed=int(body.get('seed') if body.get('seed') is not None else 42),
+        )
+        if not plan.get('ok'):
+            return handler.send(422, {'status': 'REJECTED', 'error': plan.get('error'), 'plan': plan})
+        return handler.send(200, {
+            'status': 'DRY_RUN' if body.get('dry_run') else ('COMPILED_READY' if plan['backend_available'] else 'BACKEND_UNAVAILABLE'),
+            'plan_sha256': plan['plan_sha256'],
+            'selected_backend': plan['selected_backend'],
+            'model_id': plan['model_id'],
+            'condition_coverage': plan['condition_coverage'],
+            'rights_meet': plan['rights_meet'],
+            'backend_payload': plan['backend_payload'],
+        })
+    if name=='execute_motion_program' and write:
+        from motion_program_executor import execute_motion_program
+        body = handler.body(limit=16*1024)
+        src = body.get('program') if isinstance(body.get('program'), dict) else (body.get('intent') if isinstance(body.get('intent'), dict) else str(body.get('text') or ''))
+        res = execute_motion_program(
+            src,
+            store_root=handler.server.store.root,
+            budget=body.get('budget'),
+            allow_hosted_llm=body.get('allow_hosted_llm', False),
+            intended_use=body.get('intended_use'),
+            dry_run=bool(body.get('dry_run', False)),
+            commit_lineage=bool(body.get('commit_lineage', False)),
+            owner=user['username'],
+        )
+        out = {k: v for k, v in res.items() if k != 'human_motion'}
+        if 'robot_results' in out and isinstance(out['robot_results'], dict):
+            out['verdicts'] = {r: rr.get('verdict') for r, rr in out['robot_results'].items()}
+            out['fidelity_reports'] = {r: rr.get('fidelity') for r, rr in out['robot_results'].items()}
+            out.pop('robot_results', None)
+        return handler.send(200, out)
+    if name=='resolve_motion_program' and not write:
+        import motion_program_patch as mpp
+        try:
+            return handler.send(200, mpp.resolve_motion_program(
+                handler.server.store.root,
+                source_kind=(query.get('source_kind') or [''])[0].strip(),
+                motion_id=(query.get('motion_id') or [''])[0].strip(),
+                collection_id=(query.get('collection_id') or [''])[0].strip(),
+                item_id=(query.get('item_id') or [''])[0].strip(),
+                robot=(query.get('robot') or ['casbot02_27dof'])[0].strip(),
+                intended_use=(query.get('intended_use') or ['research'])[0].strip(),
+                owner=user['username'],
+                is_admin=(user.get('role') == 'admin'),
+                store=handler.server.store,
+            ))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='onboard_motion_program' and write:
+        import motion_program_patch as mpp
+        body = handler.body(limit=16*1024)
+        safe_body = {
+            'source_kind': body.get('source_kind'),
+            'motion_id': body.get('motion_id'),
+            'collection_id': body.get('collection_id'),
+            'item_id': body.get('item_id'),
+            'robot': body.get('robot') or 'casbot02_27dof',
+            'intended_use': body.get('intended_use') or 'research',
+        }
+        try:
+            return handler.send(200, mpp.onboard_motion_program(
+                handler.server.store.root,
+                safe_body,
+                owner=user['username'],
+                is_admin=(user.get('role') == 'admin'),
+                store=handler.server.store,
+            ))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='propose_motion_program' and write:
+        import motion_program_patch as mpp
+        try:
+            return handler.send(200, mpp.propose_motion_program(handler.server.store.root, handler.body(limit=16*1024), owner=user['username']))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='patch_motion_program' and write:
+        import motion_program_patch as mpp
+        try:
+            body = handler.body(limit=16*1024)
+            body['_is_admin'] = (user.get('role') == 'admin')
+            return handler.send(200, mpp.patch_motion_program(handler.server.store.root, body, owner=user['username']))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='get_motion_program_status' and not write:
+        import motion_program_patch as mpp
+        pid = (query.get('program_id') or [''])[0].strip()
+        jid = (query.get('job_id') or [''])[0].strip()
+        try:
+            return handler.send(200, mpp.get_motion_program_status(handler.server.store.root, program_id=pid, job_id=jid, owner=user['username']))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='commit_motion_patch' and write:
+        import motion_program_patch as mpp
+        body = handler.body(limit=8*1024)
+        if body.get('user_confirmed') is not True:
+            return handler.send(400, {'ok': False, 'error': 'INVALID_PATCH', 'detail': 'Explicit user_confirmed=true required for commit_motion_patch'})
+        try:
+            return handler.send(200, mpp.commit_motion_patch(handler.server.store.root, body, owner=user['username']))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='revert_motion_revision' and write:
+        import motion_program_patch as mpp
+        body = handler.body(limit=8*1024)
+        if body.get('user_confirmed') is not True:
+            return handler.send(400, {'ok': False, 'error': 'INVALID_PATCH', 'detail': 'Explicit user_confirmed=true required for revert_motion_revision'})
+        try:
+            return handler.send(200, mpp.revert_motion_revision(handler.server.store.root, body, owner=user['username']))
+        except mpp.PatchError as exc:
+            return handler.send(exc.status_code, exc.to_dict())
+    if name=='public_feedback_list' and not write:
+        from public_collections import list_feedback
+        return handler.send(200, list_feedback(handler.server.store, user, query))
+    if name=='public_feedback' and write:
+        from public_collections import PublicCollectionMissing, mutate_feedback
+        try:
+            return handler.send(201, mutate_feedback(handler.server.store, user, handler.body(limit=16*1024)))
+        except PublicCollectionMissing as exc:
+            return handler.send(404, {'error': str(exc)})
+    if name=='public_download' and not write:
+        from public_collections import PublicCollectionMissing, download_single
+        try:
+            raw, filename = download_single(handler.server.store, queue, user, query)
+        except PublicCollectionMissing as exc:
+            return handler.send(404, {'error': str(exc)})
+        return handler.send(200, raw, 'application/octet-stream', attachment=filename)
+    if name=='public_batch_download' and not write:
+        from public_collections import PublicCollectionMissing, batch_download, semantic_batch_download
+        try:
+            if query.get('collection_id', [''])[0] and not query.get('q', [''])[0]:
+                raw, filename = batch_download(handler.server.store, queue, user, query)
+            else:
+                raw, filename = semantic_batch_download(handler.server.store, queue, user, query)
+        except PublicCollectionMissing as exc:
+            return handler.send(404, {'error': str(exc)})
+        return handler.send(200, raw, 'application/zip', attachment=filename)
     return handler.send(405,{'error':'Method not allowed'})
 
 def handle_keys(handler,path,write,user):

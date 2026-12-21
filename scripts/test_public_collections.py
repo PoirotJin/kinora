@@ -211,3 +211,142 @@ def test_routes_access_and_nginx_contract():
     nginx_text = (PROJECT / 'deploy' / 'nginx.conf').read_text(encoding='utf-8')
     violations = verify_nginx_contract(nginx_text)
     assert violations == [], f'Nginx contract violations: {violations}'
+
+
+def test_bilingual_semantic_search_and_batch_download(tmp_path):
+    store = FakeStore(tmp_path)
+    admin = {'username': 'root', 'role': 'admin'}
+    alice = {'username': 'alice', 'role': 'user'}
+
+    pc.mutate(store, None, admin, {'action': 'create_collection', 'id': 'amass_cmu', 'name': 'AMASS · CMU', 'source_dataset': 'AMASS / CMU'})
+    base = pc.storage_root(tmp_path) / 'amass_cmu'
+    (base / 'source').mkdir(parents=True)
+    (base / 'retarget' / 'casbot02_27dof').mkdir(parents=True)
+
+    samples = [
+        ('s_stairs', 'A person climbing stairs steadily up a staircase', 'stair_climbing'),
+        ('s_stairs_dance', 'A person climbing stairs while dancing and jumping', 'stair_climbing'),
+        ('s_walk_fwd', 'A person walking forward in a straight line', 'walking'),
+        ('s_walk_bwd', 'A person walking backward slowly', 'walking'),
+    ]
+    for iid, title, cat in samples:
+        _write_source_npz(base / 'source' / f'{iid}.npz')
+        _write_retarget_npz(base / 'retarget' / 'casbot02_27dof' / f'{iid}.npz', dof=27)
+        pc.mutate(store, None, admin, {
+            'action': 'add_item', 'collection_id': 'amass_cmu', 'item_id': iid,
+            'title': title, 'category': cat, 'source_relpath': f'amass_cmu/source/{iid}.npz',
+        })
+        pc.mutate(store, None, admin, {
+            'action': 'attach_retarget', 'collection_id': 'amass_cmu', 'item_id': iid,
+            'robot': 'casbot02_27dof', 'result_relpath': f'amass_cmu/retarget/casbot02_27dof/{iid}.npz',
+        })
+
+    # 纯走楼梯 -> excludes the compound dancing/jumping clip
+    res_stairs = pc.semantic_search(store, alice, {'q': ['纯走楼梯']})
+    assert [it['item_id'] for it in res_stairs['items']] == ['s_stairs']
+
+    # 向前走 -> matches forward walk, excludes backward walk
+    res_fwd = pc.semantic_search(store, alice, {'q': ['向前走']})
+    assert [it['item_id'] for it in res_fwd['items']] == ['s_walk_fwd']
+
+    # 向后走 -> matches backward walk
+    res_bwd = pc.semantic_search(store, alice, {'q': ['向后走'], 'robot': ['casbot02_27dof']})
+    assert [it['item_id'] for it in res_bwd['items']] == ['s_walk_bwd']
+
+    # Semantic batch download ZIP
+    zbytes, zname = pc.semantic_batch_download(store, None, alice, {
+        'q': ['向后走'], 'include_source': ['1'], 'robots': ['casbot02_27dof'],
+    })
+    assert zname.endswith('.zip')
+    with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+        names = set(zf.namelist())
+        assert 'source/amass_cmu__s_walk_bwd.npz' in names
+        assert 'retarget/casbot02_27dof/amass_cmu__s_walk_bwd.npz' in names
+        assert 'manifest.json' in names
+
+
+def test_bilingual_fuzzy_in_collection_qwen_flash_and_feedback(tmp_path, monkeypatch):
+    monkeypatch.setenv('KINORA_DISABLE_QWEN_SEARCH', '1')
+    store = FakeStore(tmp_path)
+    admin = {'username': 'root', 'role': 'admin'}
+    alice = {'username': 'alice', 'role': 'user'}
+    bob = {'username': 'bob', 'role': 'user'}
+
+    assert allowed(alice, '/api/library/public-collections/feedback', False) is True
+    assert allowed(alice, '/api/library/public-collections/feedback', True) is True
+
+    pc.mutate(store, None, admin, {'action': 'create_collection', 'id': 'bandai', 'name': 'BANDAI', 'source_dataset': 'BANDAI'})
+    base = pc.storage_root(tmp_path) / 'bandai' / 'source'
+    base.mkdir(parents=True)
+    clips = [
+        ('bow_01', 'A person bows politely forward in a timid and hesitant style in place.', 'conversational_gesture'),
+        ('wave_02', 'A person waves goodbye with one hand in a sad and downcast style in place.', 'conversational_gesture'),
+        ('chair_03', 'In a furnished indoor room, a person performs: Right hand wipes the chair.', 'scene_interaction'),
+    ]
+    for iid, title, cat in clips:
+        _write_source_npz(base / f'{iid}.npz')
+        pc.mutate(store, None, admin, {
+            'action': 'add_item', 'collection_id': 'bandai', 'item_id': iid,
+            'title': title, 'category': cat, 'source_relpath': f'bandai/source/{iid}.npz',
+        })
+
+    # Chinese compound query matches English stylized caption inside get_collection
+    r_bow = pc.get_collection(store, alice, {'id': ['bandai'], 'q': ['礼貌鞠躬']})
+    assert [it['item_id'] for it in r_bow['items']] == ['bow_01']
+
+    # English inflection + 1-edit typo fuzzy match ("bowing timd")
+    r_fuzzy = pc.get_collection(store, alice, {'id': ['bandai'], 'q': ['bowing timd']})
+    assert [it['item_id'] for it in r_fuzzy['items']] == ['bow_01']
+
+    # Chinese object + action ("擦椅子")
+    r_chair = pc.get_collection(store, alice, {'id': ['bandai'], 'q': ['擦椅子']})
+    assert [it['item_id'] for it in r_chair['items']] == ['chair_03']
+
+    # Qwen Flash semantic expansion plan
+    monkeypatch.setattr(pc, '_expand_query_with_qwen_flash', lambda q, store_root=None, user=None: {
+        'model': 'qwen3.8-flash',
+        'must_groups': [['goodbye', 'farewell', 'wave', 'waves', '道别'], ['downcast', 'sad', 'gloomy', '垂头丧气']],
+        'boost_terms': ['one hand'],
+        'exclude_terms': ['happy'],
+        'categories': ['conversational_gesture'],
+        'pure': False,
+    })
+    r_qwen = pc.get_collection(store, alice, {'id': ['bandai'], 'q': ['垂头丧气挥手道别']})
+    assert r_qwen['search_backend'] == 'qwen:qwen3.8-flash'
+    assert [it['item_id'] for it in r_qwen['items']] == ['wave_02']
+
+    # Submit feedback as regular user
+    fb_res = pc.mutate_feedback(store, alice, {
+        'action': 'submit',
+        'collection_id': 'bandai',
+        'item_id': 'bow_01',
+        'robot': 'casbot02_27dof',
+        'issue_type': 'foot_slip',
+        'bad_start_frame': 15,
+        'bad_end_frame': 45,
+        'description': '鞠躬时左脚轻微打滑',
+        'auto_process': False,
+    })
+    assert fb_res['ok'] is True
+    fb_id = fb_res['feedback']['feedback_id']
+    assert fb_id.startswith('fb_')
+
+    # Item reflects pending feedback badge count
+    col_after = pc.get_collection(store, alice, {'id': ['bandai']})
+    bow_item = next(it for it in col_after['items'] if it['item_id'] == 'bow_01')
+    assert bow_item['feedback_count'] == 1
+    assert bow_item['feedback_pending'] == 1
+
+    # Bob only sees his own feedback in global list, while admin sees all
+    assert pc.list_feedback(store, bob, {})['total'] == 0
+    assert pc.list_feedback(store, alice, {})['total'] == 1
+    admin_list = pc.list_feedback(store, admin, {'status': ['pending']})
+    assert admin_list['total'] == 1
+    assert admin_list['items'][0]['feedback_id'] == fb_id
+
+    # Non-admin cannot dismiss
+    with pytest.raises(Forbidden):
+        pc.mutate_feedback(store, bob, {'action': 'dismiss', 'feedback_id': fb_id})
+    dismissed = pc.mutate_feedback(store, admin, {'action': 'dismiss', 'feedback_id': fb_id, 'note': '已归档'})
+    assert dismissed['feedback']['status'] == 'dismissed'
+

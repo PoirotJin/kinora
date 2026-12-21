@@ -327,6 +327,25 @@ def main():
     p=commands.add_parser('retarget');p.add_argument('--id',required=True);p.add_argument('--motion',required=True);p.add_argument('--robot',required=True);p.add_argument('--parameters',type=json.loads);p.add_argument('--preset-id');p.add_argument('--preset-version',type=int);p.add_argument('--parent-job-id');p.add_argument('--force-new',action='store_true',help='Explicitly compute a new version with these parameters; preserves old results and consumes compute. Default reuses a prior successful version, including its old parameters.')
     p=commands.add_parser('upload');p.add_argument('file');p.add_argument('--id',required=True);p.add_argument('--text',required=True)
     p=commands.add_parser('download');p.add_argument('id');p.add_argument('--kind',choices=['source','retarget'],default='retarget');p.add_argument('--out',required=True)
+    p=commands.add_parser('public-collections',help='List public open-source dataset collections or inspect one by --id');p.add_argument('--id',default='');p.add_argument('--q',default='');p.add_argument('--category',default='');p.add_argument('--robot',default='');p.add_argument('--intended-use',default='',choices=['','research','commercial','training']);p.add_argument('--robot-pass-only',action='store_true');p.add_argument('--start-support',default='');p.add_argument('--end-support',default='');p.add_argument('--min-loopability',type=float);p.add_argument('--max-skate-mps',type=float);p.add_argument('--disable-index-rank',action='store_true');p.add_argument('--offset',type=int,default=0);p.add_argument('--limit',type=int,default=50)
+    p=commands.add_parser('public-search',help='Bilingual semantic search across public collections (e.g. "纯走楼梯", "向前走", "向后走")');p.add_argument('--q',required=True);p.add_argument('--collection',default='');p.add_argument('--category',default='');p.add_argument('--robot',default='');p.add_argument('--intended-use',default='',choices=['','research','commercial','training']);p.add_argument('--robot-pass-only',action='store_true');p.add_argument('--start-support',default='');p.add_argument('--end-support',default='');p.add_argument('--min-loopability',type=float);p.add_argument('--max-skate-mps',type=float);p.add_argument('--disable-index-rank',action='store_true');p.add_argument('--pure',action='store_true');p.add_argument('--duration-min',type=float);p.add_argument('--duration-max',type=float);p.add_argument('--offset',type=int,default=0);p.add_argument('--limit',type=int,default=30)
+    p=commands.add_parser('public-download',help='Download single item or semantic batch ZIP from public collections');p.add_argument('--q',default='');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--kind',choices=['source','retarget'],default='source');p.add_argument('--category',default='');p.add_argument('--robot',default='',help='Single robot filter or target robot for --item');p.add_argument('--robots',default='all',help='Robots to include in batch ZIP (all, none, or comma-separated IDs)');p.add_argument('--intended-use',default='',choices=['','research','commercial','training']);p.add_argument('--no-source',action='store_true',help='Exclude human source NPZs from batch ZIP');p.add_argument('--pure',action='store_true');p.add_argument('--offset',type=int,default=0);p.add_argument('--limit',type=int,default=50);p.add_argument('--out',required=True)
+    p=commands.add_parser('motion-digest',help='Compute kinematic, segment, handle, and boundary MotionDigest');p.add_argument('--motion-id',default='');p.add_argument('--job-id',default='');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--robot',default='');p.add_argument('--intended-use',default='',choices=['','research','commercial','training'])
+    p=commands.add_parser('motion-verdict',help='Run L0-L4 MotionQualityReport verifier');p.add_argument('--motion-id',default='');p.add_argument('--job-id',default='');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--robot',default='');p.add_argument('--max-level',default='',choices=['','L0','L1','L2','L3','L4']);p.add_argument('--intended-use',default='',choices=['','research','commercial','training'])
+    p=commands.add_parser('artifact-revisions',help='Inspect immutable artifact revision lineage, rights_meet, and verdicts');p.add_argument('--artifact-id',default='');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--robot',default='')
+    p=commands.add_parser('motion-repair',help='Run deterministic zero-LLM staged repair with fidelity gate and optional CAS commit');p.add_argument('--collection',required=True);p.add_argument('--item',required=True);p.add_argument('--robot',required=True);p.add_argument('--commit',action='store_true');p.add_argument('--expected-head-id',type=int);p.add_argument('--expected-generation',type=int);p.add_argument('--max-level',default='L2',choices=['L2','L3']);p.add_argument('--intended-use',default='',choices=['','research','commercial','training'])
+    p=commands.add_parser('compile-intent',help='Compile text into canonical MotionIntent and backend CompiledPlan');p.add_argument('--text',required=True);p.add_argument('--backend',default='auto',choices=['auto','kora2','kimodo','kora3']);p.add_argument('--duration',type=float,default=8.0);p.add_argument('--seed',type=int,default=42);p.add_argument('--robots',default='casbot02_27dof');p.add_argument('--intended-use',default='research',choices=['research','commercial']);p.add_argument('--allow-hosted-llm',action='store_true')
+    p=commands.add_parser('generate-v2',help='Compile and prepare/execute MotionIntent via backend compiler');p.add_argument('--text',required=True);p.add_argument('--backend',default='auto',choices=['auto','kora2','kimodo','kora3']);p.add_argument('--duration',type=float,default=8.0);p.add_argument('--seed',type=int,default=42);p.add_argument('--robots',default='casbot02_27dof');p.add_argument('--intended-use',default='research',choices=['research','commercial']);p.add_argument('--dry-run',action='store_true');p.add_argument('--allow-hosted-llm',action='store_true')
+    p=commands.add_parser('execute-program',help='Execute hybrid MotionProgram v1 choreography engine');p.add_argument('--text',required=True);p.add_argument('--intended-use',default='research',choices=['research','commercial']);p.add_argument('--dry-run',action='store_true');p.add_argument('--commit-lineage',action='store_true');p.add_argument('--allow-hosted-llm',action='store_true')
+    p=commands.add_parser('resolve-motion-program',help='Read-only check whether a motion or public item is patchable');p.add_argument('--source-kind',required=True,choices=['motion','public_item']);p.add_argument('--motion-id',default='');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--robot',default='casbot02_27dof');p.add_argument('--intended-use',default='research',choices=['research','commercial'])
+    p=commands.add_parser('onboard-motion-program',help='Idempotently onboard a motion or public item into program_executions');p.add_argument('--source-kind',required=True,choices=['motion','public_item']);p.add_argument('--motion-id',default='');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--robot',default='casbot02_27dof');p.add_argument('--intended-use',default='research',choices=['research','commercial'])
+    p=commands.add_parser('propose-motion-program',help='Parse instruction + selection into one typed op (replace_source, replace_action, set_tempo, set_spatial_pin)');p.add_argument('--program-id',default='');p.add_argument('--instruction',required=True);p.add_argument('--start-frame',type=int);p.add_argument('--end-frame',type=int);p.add_argument('--preserve-mode',default='local',choices=['local','world']);p.add_argument('--intended-use',default='research',choices=['research','commercial']);p.add_argument('--allow-hosted-llm',action='store_true')
+    p=commands.add_parser('patch-motion-program',help='Incrementally patch program selection into immutable preview (single op)');p.add_argument('--program-id',required=True);p.add_argument('--ops-json',required=True);p.add_argument('--start-frame',type=int,required=True);p.add_argument('--end-frame',type=int,required=True);p.add_argument('--preserve-mode',default='local',choices=['local','world']);p.add_argument('--base-revision-id',type=int,default=0);p.add_argument('--expected-generation',type=int,default=0)
+    p=commands.add_parser('motion-program-status',help='Get program HEAD digest/revisions or async patch job status');p.add_argument('--program-id',default='');p.add_argument('--job-id',default='')
+    p=commands.add_parser('commit-motion-patch',help='Atomically CAS-commit a verified preview_id onto HEAD');p.add_argument('--program-id',required=True);p.add_argument('--preview-id',required=True);p.add_argument('--preview-manifest-hash',required=True);p.add_argument('--expected-generation',type=int,required=True);p.add_argument('--base-revision-id',type=int);p.add_argument('--confirm',action='store_true')
+    p=commands.add_parser('revert-motion-revision',help='Append-only revert to an approved prior revision');p.add_argument('--program-id',required=True);p.add_argument('--target-revision-id',type=int,required=True);p.add_argument('--expected-generation',type=int,required=True);p.add_argument('--confirm',action='store_true')
+    p=commands.add_parser('public-feedback',help='Report a problematic motion/retarget item for EIDO incremental fine-tuning & re-inference');p.add_argument('--collection',required=True);p.add_argument('--item',required=True);p.add_argument('--robot',default='all',help='Robot ID (e.g. casbot02_27dof, casbot02_23dof, unitree_g1_23dof, source, or all)');p.add_argument('--issue',default='other',choices=['foot_slip','ground_penetration','self_collision','wrist_pose','balance_tilt','jitter','tracking_mismatch','missing_retarget','other']);p.add_argument('--start-frame',type=int);p.add_argument('--end-frame',type=int);p.add_argument('--note',default='');p.add_argument('--no-auto-train',action='store_true',help='Queue feedback without immediately triggering background EIDO fine-tune')
+    p=commands.add_parser('public-feedback-list',help='List public motion feedback items and EIDO retraining status');p.add_argument('--collection',default='');p.add_argument('--item',default='');p.add_argument('--robot',default='');p.add_argument('--status',default='');p.add_argument('--mine',action='store_true');p.add_argument('--offset',type=int,default=0);p.add_argument('--limit',type=int,default=50)
     p=commands.add_parser('run');p.add_argument('manifest');p.add_argument('--out',required=True);p.add_argument('--wait-timeout',type=int,default=7200)
     args=parser.parse_args()
     if args.command in ('prompt-guide','check-prompt'):
@@ -349,6 +368,83 @@ def main():
         if path.stat().st_size>12*1024*1024:raise ValueError('NPZ maximum size is 12 MiB')
         result=client.request('import',dict(id=args.id,text=args.text,npz_base64=base64.b64encode(path.read_bytes()).decode()))
     elif args.command=='download':result=download(client,args.id,args.out,kind=args.kind)
+    elif args.command=='public-collections':
+        params={k:v for k,v in dict(id=args.id,q=args.q,category=args.category,robot=args.robot,intended_use=args.intended_use,robot_pass_only='1' if args.robot_pass_only else '',start_support=args.start_support,end_support=args.end_support,min_loopability=args.min_loopability,max_skate_mps=args.max_skate_mps,disable_index_rank='1' if args.disable_index_rank else '',offset=args.offset,limit=args.limit).items() if v not in ('',None)}
+        result=client.request('public_collections'+('?'+urllib.parse.urlencode(params) if params else ''))
+    elif args.command=='public-search':
+        params={k:v for k,v in dict(q=args.q,collection=args.collection,category=args.category,robot=args.robot,intended_use=args.intended_use,robot_pass_only='1' if args.robot_pass_only else '',start_support=args.start_support,end_support=args.end_support,min_loopability=args.min_loopability,max_skate_mps=args.max_skate_mps,disable_index_rank='1' if args.disable_index_rank else '',pure='1' if args.pure else '',duration_min=args.duration_min,duration_max=args.duration_max,offset=args.offset,limit=args.limit).items() if v not in ('',None)}
+        result=client.request('public_search?'+urllib.parse.urlencode(params))
+    elif args.command=='motion-digest':
+        params={k:v for k,v in dict(motion_id=args.motion_id,job_id=args.job_id,collection_id=args.collection,item_id=args.item,robot=args.robot,intended_use=args.intended_use).items() if v not in ('',None)}
+        result=client.request('motion_digest?'+urllib.parse.urlencode(params))
+    elif args.command=='motion-verdict':
+        params={k:v for k,v in dict(motion_id=args.motion_id,job_id=args.job_id,collection_id=args.collection,item_id=args.item,robot=args.robot,max_level=args.max_level,intended_use=args.intended_use).items() if v not in ('',None)}
+        result=client.request('motion_verdict?'+urllib.parse.urlencode(params),timeout=60)
+    elif args.command=='artifact-revisions':
+        params={k:v for k,v in dict(artifact_id=args.artifact_id,collection_id=args.collection,item_id=args.item,robot=args.robot).items() if v not in ('',None)}
+        result=client.request('artifact_revisions?'+urllib.parse.urlencode(params),timeout=20)
+    elif args.command=='motion-repair':
+        payload=dict(collection_id=args.collection,item_id=args.item,robot=args.robot,dry_run=not args.commit,max_level=args.max_level)
+        if args.intended_use:payload['intended_use']=args.intended_use
+        if args.expected_head_id is not None:payload['expected_head_id']=args.expected_head_id
+        if args.expected_generation is not None:payload['expected_generation']=args.expected_generation
+        result=client.request('motion_repair',payload,timeout=120)
+    elif args.command=='compile-intent':
+        payload=dict(text=args.text,backend=args.backend,duration_s=args.duration,seed=args.seed,target_robots=[r.strip() for r in args.robots.split(',') if r.strip()],intended_use=args.intended_use,allow_hosted_llm=bool(args.allow_hosted_llm))
+        result=client.request('compile_motion_intent',payload,timeout=30)
+    elif args.command=='generate-v2':
+        payload=dict(text=args.text,backend=args.backend,duration_s=args.duration,seed=args.seed,target_robots=[r.strip() for r in args.robots.split(',') if r.strip()],intended_use=args.intended_use,dry_run=bool(args.dry_run),allow_hosted_llm=bool(args.allow_hosted_llm))
+        result=client.request('generate_motion_v2',payload,timeout=60)
+    elif args.command=='execute-program':
+        payload=dict(text=args.text,intended_use=args.intended_use,dry_run=bool(args.dry_run),commit_lineage=bool(args.commit_lineage),allow_hosted_llm=bool(args.allow_hosted_llm))
+        result=client.request('execute_motion_program',payload,timeout=180)
+    elif args.command=='resolve-motion-program':
+        params={k:v for k,v in dict(source_kind=args.source_kind,motion_id=args.motion_id,collection_id=args.collection,item_id=args.item,robot=args.robot,intended_use=args.intended_use).items() if v}
+        result=client.request('resolve_motion_program?'+urllib.parse.urlencode(params),timeout=30)
+    elif args.command=='onboard-motion-program':
+        payload={k:v for k,v in dict(source_kind=args.source_kind,motion_id=args.motion_id,collection_id=args.collection,item_id=args.item,robot=args.robot,intended_use=args.intended_use).items() if v}
+        result=client.request('onboard_motion_program',payload,timeout=180)
+    elif args.command=='propose-motion-program':
+        payload=dict(instruction=args.instruction,preserve_mode=args.preserve_mode,intended_use=args.intended_use,allow_hosted_llm=bool(args.allow_hosted_llm))
+        if args.program_id:payload['program_id']=args.program_id
+        if args.start_frame is not None and args.end_frame is not None:payload['selection']=[args.start_frame,args.end_frame]
+        result=client.request('propose_motion_program',payload,timeout=60)
+    elif args.command=='patch-motion-program':
+        payload=dict(program_id=args.program_id,ops=json.loads(args.ops_json),selection=[args.start_frame,args.end_frame],preserve_mode=args.preserve_mode,base_revision_id=args.base_revision_id,expected_generation=args.expected_generation)
+        result=client.request('patch_motion_program',payload,timeout=180)
+    elif args.command=='motion-program-status':
+        params={k:v for k,v in dict(program_id=args.program_id,job_id=args.job_id).items() if v}
+        result=client.request('get_motion_program_status?'+urllib.parse.urlencode(params),timeout=30)
+    elif args.command=='commit-motion-patch':
+        payload=dict(program_id=args.program_id,preview_id=args.preview_id,preview_manifest_hash=args.preview_manifest_hash,expected_generation=args.expected_generation,user_confirmed=bool(args.confirm))
+        if args.base_revision_id is not None:payload['base_revision_id']=args.base_revision_id
+        result=client.request('commit_motion_patch',payload,timeout=60)
+    elif args.command=='revert-motion-revision':
+        payload=dict(program_id=args.program_id,target_revision_id=args.target_revision_id,expected_generation=args.expected_generation,user_confirmed=bool(args.confirm))
+        result=client.request('revert_motion_revision',payload,timeout=60)
+    elif args.command=='public-download':
+        out_path=Path(args.out);out_path.parent.mkdir(parents=True,exist_ok=True)
+        if args.item:
+            if not args.collection:raise ValueError('--item requires --collection')
+            params=dict(collection_id=args.collection,item_id=args.item,kind=args.kind)
+            if args.intended_use:params['intended_use']=args.intended_use
+            if args.kind=='retarget':
+                if not args.robot:raise ValueError('--kind retarget requires --robot')
+                params['robot']=args.robot
+            raw=client.request('public_download?'+urllib.parse.urlencode(params),binary=True)
+        else:
+            params={k:v for k,v in dict(q=args.q,collection=args.collection,collection_id=args.collection if not args.q else '',category=args.category,robot=args.robot,robots=args.robots,intended_use=args.intended_use,include_source='0' if args.no_source else '1',pure='1' if args.pure else '',offset=args.offset,limit=args.limit).items() if v not in ('',None)}
+            raw=client.request('public_batch_download?'+urllib.parse.urlencode(params),binary=True)
+        out_path.write_bytes(raw)
+        result=dict(ok=True,saved=str(out_path.resolve()),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+    elif args.command=='public-feedback':
+        payload=dict(action='submit',collection_id=args.collection,item_id=args.item,robot=args.robot,issue_type=args.issue,description=args.note,auto_process=not args.no_auto_train)
+        if args.start_frame is not None:payload['bad_start_frame']=args.start_frame
+        if args.end_frame is not None:payload['bad_end_frame']=args.end_frame
+        result=client.request('public_feedback',payload)
+    elif args.command=='public-feedback-list':
+        params={k:v for k,v in dict(collection_id=args.collection,item_id=args.item,robot=args.robot,status=args.status,mine='1' if args.mine else '',offset=args.offset,limit=args.limit).items() if v not in ('',None)}
+        result=client.request('public_feedback_list'+('?'+urllib.parse.urlencode(params) if params else ''))
     else:result=run_manifest(client,args.manifest,args.out,args.wait_timeout)
     print(json.dumps(result,ensure_ascii=False,indent=2))
 

@@ -467,7 +467,7 @@ class Custom:
             normalized = farm.normalized(text)
             item={'id':farm.task_id({'topic':'custom','text':normalized,**options}),'topic_id':'custom',
                 'text':text,'duration_s':row['duration'],'attributes':{},
-                'source':{'model':response.get('model','qwen3.8-flash'),'request_id':response.get('id'),
+                'source':{'model':response.get('model','qwen4-35b-a3b'),'request_id':response.get('id'),
                     'custom_request_id':key,'original_description':json.loads(row['rewrite_meta']).get('original_description') or row['description'],'rewrite_model':row['rewrite_model'],'rewrite_meta':json.loads(row['rewrite_meta']),'policy':policy,'motion_verified':False}}
             item.update(options)
             if 'scene' in options:

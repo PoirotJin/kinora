@@ -25,7 +25,7 @@ class ClientTests(JournalIsolatedTestCase):
         for workflow in ('generate','generate_retarget','retarget'):
             with tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp);item=dict(id='sample',text='A person walks slowly forward with relaxed arms and separate foot tracks throughout the motion.',motion_id='m00000001')
-                manifest=dict(workflow=workflow,robot='unitree_g1_23dof',items=[item]);p=root/'manifest.json';p.write_text(json.dumps(manifest));c=Fake()
+                manifest=dict(workflow=workflow,robot='casbot02_27dof',items=[item]);p=root/'manifest.json';p.write_text(json.dumps(manifest));c=Fake()
                 cli.run_manifest(c,p,root/'out',10)
                 posts=[name for name,v,b in c.calls if v is not None]
                 self.assertEqual('generate' in posts,workflow!='retarget');self.assertEqual('retarget' in posts,workflow!='generate')
@@ -38,7 +38,7 @@ class ClientTests(JournalIsolatedTestCase):
             root = Path(folder)
             manifest = root/'manifest.json'
             output = root/'out'
-            manifest.write_text(json.dumps(dict(workflow='retarget',robot='unitree_g1_23dof',
+            manifest.write_text(json.dumps(dict(workflow='retarget',robot='casbot02_27dof',
                 items=[dict(id='sample',motion_id='m00000001')])))
             with self.assertRaisesRegex(RuntimeError,'重定向结果文件缺失'):
                 cli.run_manifest(client,manifest,output,1)
@@ -63,7 +63,11 @@ class ClientTests(JournalIsolatedTestCase):
         self.assertEqual(set(names),{'workflow_recovery','get_prompt_guidance','check_motion_prompt','motionfarm_info',
             'search_motions','list_tags','quality_report','get_motion','generate_motion','import_motion','retarget_motion',
             'get_job','cancel_job','download_artifact','motion_task_capabilities','list_motion_tasks','get_motion_task',
-            'create_motion_task','motion_task_step','feedback_motion_task','cancel_motion_task','import_motion_patch'})
+            'create_motion_task','motion_task_step','feedback_motion_task','cancel_motion_task','import_motion_patch',
+            'motion_digest','motion_verdict','artifact_revisions','motion_repair','public_collections','public_search',
+            'compile_motion_intent','generate_motion_v2','execute_motion_program',
+            'resolve_motion_program','onboard_motion_program',
+            'propose_motion_program','patch_motion_program','get_motion_program_status','commit_motion_patch','revert_motion_revision'})
         self.assertEqual(len(names),len(set(names)))
     def test_mcp_generate_does_not_retarget(self):
         c=Fake();mcp.invoke('generate_motion',dict(request_id='stable-id-1',text='A person walks slowly forward with relaxed arms and separate foot tracks throughout the motion.',prompt_mode='exact_english'),c)
@@ -225,7 +229,7 @@ class RecoveryV04Tests(JournalIsolatedTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'manifest.json'
             item=dict(id='sample',text=LocalRewriteTests.text,seed=0,parent_request_id='parent-01',parameters={'smooth_weight':1},parent_job_id='d'*32)
-            p.write_text(json.dumps(dict(workflow='generate_retarget',robot='unitree_g1_23dof',items=[item])))
+            p.write_text(json.dumps(dict(workflow='generate_retarget',robot='casbot02_27dof',items=[item])))
             c=Fake();cli.run_manifest(c,p,Path(tmp)/'out',10)
             generate=next(v for e,v,_ in c.calls if e=='generate');retarget=next(v for e,v,_ in c.calls if e=='retarget')
             self.assertEqual(generate['seed'],0);self.assertEqual(generate['parent_request_id'],'parent-01')

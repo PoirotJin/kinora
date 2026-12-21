@@ -713,6 +713,18 @@ class Handler(BaseHTTPRequestHandler):
                 except PublicCollectionMissing as exc:
                     return self.send(404, {'error': str(exc)})
                 return self.send(200, result)
+            if path=='/api/library/public-collections/search' and not write:
+                from public_collections import semantic_search
+                return self.send(200, semantic_search(self.server.store, user, parse_qs(parsed.query)))
+            if path=='/api/library/public-collections/feedback':
+                from public_collections import PublicCollectionMissing, list_feedback, mutate_feedback
+                try:
+                    if write:
+                        res = mutate_feedback(self.server.store, user, self.body())
+                        return self.send(201, res)
+                    return self.send(200, list_feedback(self.server.store, user, parse_qs(parsed.query)))
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
             if path=='/api/library/public-collections/preview.bin' and not write:
                 from public_collections import PublicCollectionMissing, preview_source
                 try:
@@ -738,9 +750,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(404, {'error': str(exc)})
                 return self.send(200, raw, 'application/octet-stream', attachment=filename)
             if path=='/api/library/public-collections/batch-download' and not write:
-                from public_collections import PublicCollectionMissing, batch_download
+                from public_collections import PublicCollectionMissing, batch_download, semantic_batch_download
+                q_params = parse_qs(parsed.query)
                 try:
-                    raw, filename = batch_download(self.server.store, self.server.retarget, user, parse_qs(parsed.query))
+                    if q_params.get('collection_id', [''])[0] and not q_params.get('q', [''])[0]:
+                        raw, filename = batch_download(self.server.store, self.server.retarget, user, q_params)
+                    else:
+                        raw, filename = semantic_batch_download(self.server.store, self.server.retarget, user, q_params)
                 except PublicCollectionMissing as exc:
                     return self.send(404, {'error': str(exc)})
                 return self.send(200, raw, 'application/zip', attachment=filename)
@@ -751,6 +767,220 @@ class Handler(BaseHTTPRequestHandler):
                 from review_research import report,retarget_report
                 query=parse_qs(parsed.query);key=query.get('id',[''])[0]
                 return self.send(200,report(self.server.store,key,user) if path.endswith('/report') else retarget_report(self.server.retarget,key,user))
+            if path in ('/api/research/digest','/api/research/verdict') and not write:
+                from public_collections import PublicCollectionMissing
+                from motion_digest import compute_digest
+                from motion_verdict import compute_verdict
+                query=parse_qs(parsed.query)
+                try:
+                    payload = compute_digest(self.server.store, self.server.retarget, user, query) if path.endswith('/digest') else compute_verdict(self.server.store, self.server.retarget, user, query)
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                return self.send(200, payload)
+            if path == '/api/research/revisions' and not write:
+                from artifact_revisions import list_revisions
+                query = parse_qs(parsed.query)
+                art_id = (query.get('artifact_id', [''])[0] or '').strip()
+                if not art_id:
+                    cid = (query.get('collection_id', [''])[0] or '').strip()
+                    iid = (query.get('item_id', [''])[0] or '').strip()
+                    robot = (query.get('robot', [''])[0] or '').strip()
+                    if cid and iid and robot:
+                        art_id = f'public:{cid}:{iid}:{robot}'
+                if not art_id:
+                    raise ValueError('必须提供 artifact_id 或 collection_id + item_id + robot')
+                with closing(self.server.store.reviews()) as db:
+                    return self.send(200, list_revisions(db, art_id))
+            if path == '/api/research/repair' and write:
+                from artifact_revisions import RevisionConflict
+                from motion_repair import repair_public_artifact
+                from public_collections import PublicCollectionMissing
+                try:
+                    payload = repair_public_artifact(self.server.store, self.server.retarget, user, self.body(limit=16 * 1024))
+                except PublicCollectionMissing as exc:
+                    return self.send(404, {'error': str(exc)})
+                except RevisionConflict as exc:
+                    return self.send(409, {'error': str(exc)})
+                return self.send(200, payload)
+            if path == '/api/research/compile-intent' and write:
+                from motion_backend_compiler import compile_motion_intent
+                body = self.body(limit=16 * 1024)
+                src = body.get('intent') if isinstance(body.get('intent'), dict) else str(body.get('text') or '')
+                res = compile_motion_intent(
+                    src,
+                    backend=str(body.get('backend') or 'auto'),
+                    project_root=Path(__file__).resolve().parents[1],
+                    allow_hosted_llm=body.get('allow_hosted_llm'),
+                    intended_use=body.get('intended_use'),
+                    target_robots=body.get('target_robots'),
+                    duration_s=float(body.get('duration_s') or 8.0),
+                    seed=int(body.get('seed') if body.get('seed') is not None else 42),
+                )
+                return self.send(200 if res.get('ok') else 422, res | {'llm_usage': {'calls': 0, 'tokens': 0}})
+            if path == '/api/research/generate-v2' and write:
+                from motion_backend_compiler import compile_motion_intent
+                body = self.body(limit=16 * 1024)
+                src = body.get('intent') if isinstance(body.get('intent'), dict) else str(body.get('text') or '')
+                plan = compile_motion_intent(
+                    src,
+                    backend=str(body.get('backend') or 'auto'),
+                    project_root=Path(__file__).resolve().parents[1],
+                    allow_hosted_llm=body.get('allow_hosted_llm', False),
+                    intended_use=body.get('intended_use'),
+                    target_robots=body.get('target_robots'),
+                    duration_s=float(body.get('duration_s') or 8.0),
+                    seed=int(body.get('seed') if body.get('seed') is not None else 42),
+                )
+                if not plan.get('ok'):
+                    return self.send(422, {'status': 'REJECTED', 'error': plan.get('error'), 'plan': plan})
+                if body.get('dry_run', False):
+                    return self.send(200, {'status': 'DRY_RUN', 'plan_sha256': plan['plan_sha256'], 'selected_backend': plan['selected_backend'], 'condition_coverage': plan['condition_coverage'], 'rights_meet': plan['rights_meet'], 'backend_available': plan['backend_available']})
+                return self.send(200, {
+                    'status': 'COMPILED_READY' if plan['backend_available'] else 'BACKEND_UNAVAILABLE',
+                    'plan_sha256': plan['plan_sha256'],
+                    'selected_backend': plan['selected_backend'],
+                    'model_id': plan['model_id'],
+                    'condition_coverage': plan['condition_coverage'],
+                    'rights_meet': plan['rights_meet'],
+                    'backend_payload': plan['backend_payload'],
+                    'revision_id': None,
+                    'artifact_id': None,
+                })
+            if path == '/api/research/execute-program' and write:
+                from motion_program_executor import execute_motion_program
+                body = self.body(limit=16 * 1024)
+                src = body.get('program') if isinstance(body.get('program'), dict) else (body.get('intent') if isinstance(body.get('intent'), dict) else str(body.get('text') or ''))
+                res = execute_motion_program(
+                    src,
+                    store_root=self.server.store.root,
+                    budget=body.get('budget'),
+                    allow_hosted_llm=body.get('allow_hosted_llm', False),
+                    intended_use=body.get('intended_use'),
+                    dry_run=bool(body.get('dry_run', False)),
+                    commit_lineage=bool(body.get('commit_lineage', False)),
+                    owner=user['username'],
+                )
+                # Strip large numpy human_motion & qpos arrays before JSON response
+                out = {k: v for k, v in res.items() if k not in ('human_motion',)}
+                if 'robot_results' in out and isinstance(out['robot_results'], dict):
+                    out['verdicts'] = {r: rr.get('verdict') for r, rr in out['robot_results'].items()}
+                    out['fidelity_reports'] = {r: rr.get('fidelity') for r, rr in out['robot_results'].items()}
+                    out.pop('robot_results', None)
+                return self.send(200, out)
+            if path == '/api/research/motion-program-resolve' and not write:
+                import motion_program_patch as mpp
+                q = parse_qs(parsed.query)
+                try:
+                    return self.send(200, mpp.resolve_motion_program(
+                        self.server.store.root,
+                        source_kind=(q.get('source_kind') or [''])[0].strip(),
+                        motion_id=(q.get('motion_id') or [''])[0].strip(),
+                        collection_id=(q.get('collection_id') or [''])[0].strip(),
+                        item_id=(q.get('item_id') or [''])[0].strip(),
+                        robot=(q.get('robot') or ['casbot02_27dof'])[0].strip(),
+                        intended_use=(q.get('intended_use') or ['research'])[0].strip(),
+                        owner=user['username'],
+                        is_admin=(user.get('role') == 'admin'),
+                        store=self.server.store,
+                    ))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-onboard' and write:
+                import motion_program_patch as mpp
+                body = self.body(limit=16 * 1024)
+                # NEVER trust client-supplied owner or arbitrary file paths
+                safe_body = {
+                    'source_kind': body.get('source_kind'),
+                    'motion_id': body.get('motion_id'),
+                    'collection_id': body.get('collection_id'),
+                    'item_id': body.get('item_id'),
+                    'robot': body.get('robot') or 'casbot02_27dof',
+                    'intended_use': body.get('intended_use') or 'research',
+                }
+                try:
+                    return self.send(200, mpp.onboard_motion_program(
+                        self.server.store.root,
+                        safe_body,
+                        owner=user['username'],
+                        is_admin=(user.get('role') == 'admin'),
+                        store=self.server.store,
+                    ))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-propose' and write:
+                import motion_program_patch as mpp
+                body = self.body(limit=16 * 1024)
+                try:
+                    return self.send(200, mpp.propose_motion_program(self.server.store.root, body, owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-patch' and write:
+                import motion_program_patch as mpp
+                body = self.body(limit=16 * 1024)
+                body['_is_admin'] = (user.get('role') == 'admin')
+                try:
+                    return self.send(200, mpp.patch_motion_program(self.server.store.root, body, owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-commit' and write:
+                import motion_program_patch as mpp
+                body = self.body(limit=8 * 1024)
+                try:
+                    return self.send(200, mpp.commit_motion_patch(self.server.store.root, body, owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-revert' and write:
+                import motion_program_patch as mpp
+                body = self.body(limit=8 * 1024)
+                try:
+                    return self.send(200, mpp.revert_motion_revision(self.server.store.root, body, owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-cancel' and write:
+                import motion_program_patch as mpp
+                body = self.body(limit=4 * 1024)
+                try:
+                    return self.send(200, mpp.cancel_motion_patch(self.server.store.root, str(body.get('job_id') or ''), owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-status' and not write:
+                import motion_program_patch as mpp
+                q = parse_qs(parsed.query)
+                pid = (q.get('program_id') or [''])[0].strip()
+                jid = (q.get('job_id') or [''])[0].strip()
+                try:
+                    return self.send(200, mpp.get_motion_program_status(self.server.store.root, program_id=pid, job_id=jid, owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+            if path == '/api/research/motion-program-preview.bin' and not write:
+                import motion_program_patch as mpp
+                q = parse_qs(parsed.query)
+                pv = (q.get('preview_id') or [''])[0].strip()
+                rv_raw = (q.get('revision_id') or [''])[0].strip()
+                rv_id = int(rv_raw) if rv_raw.isdigit() else None
+                try:
+                    raw = mpp.get_human_preview_binary(self.server.store.root, preview_id=pv, revision_id=rv_id, owner=user['username'])
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
+                self._response_status = 200
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(len(raw)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if path == '/api/research/motion-program-robot-preview' and not write:
+                import motion_program_patch as mpp
+                q = parse_qs(parsed.query)
+                pv = (q.get('preview_id') or [''])[0].strip()
+                rv_raw = (q.get('revision_id') or [''])[0].strip()
+                rv_id = int(rv_raw) if rv_raw.isdigit() else None
+                rob = (q.get('robot') or ['casbot02_27dof'])[0].strip()
+                try:
+                    return self.send(200, mpp.get_robot_preview_json(self.server.store.root, preview_id=pv, revision_id=rv_id, robot=rob, owner=user['username']))
+                except mpp.PatchError as exc:
+                    return self.send(exc.status_code, exc.to_dict())
             if path == '/api/admin/audit' and not write:
                 from review_admin_ops import audit_events
                 return self.send(200,audit_events(auth,user,parse_qs(parsed.query)))

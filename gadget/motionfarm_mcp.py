@@ -49,7 +49,49 @@ TOOLS.extend([
       dict(task_id=prop(),message=prop(minLength=1,maxLength=4000),requirements=prop('array')),['task_id','message'],False),
  tool('cancel_motion_task','Stop further decisions. Already submitted external jobs remain visible and require explicit job cancellation.',dict(task_id=prop()),['task_id'],False),
  tool('import_motion_patch','Upload a user-selected numeric NPZ segment (at most 4 MiB) and splice it into the task selection. Preserve request_id on retries; creates a review candidate and never overwrites the source.',
-      dict(task_id=prop(),request_id=prop(minLength=8,maxLength=80),file=prop()),['task_id','request_id','file'],False)
+      dict(task_id=prop(),request_id=prop(minLength=8,maxLength=80),file=prop()),['task_id','request_id','file'],False),
+ tool('motion_digest','Compute deterministic kinematic, segment, semantic-handle, and boundary MotionDigest for a human motion, public item, robot retarget, or retarget job.',
+      dict(motion_id=prop(maxLength=96),job_id=prop(maxLength=96),collection_id=prop(maxLength=64),item_id=prop(maxLength=96),robot=prop(maxLength=64),intended_use=prop(enum=['','research','commercial','training']))),
+ tool('motion_verdict','Run honest level-tagged L0-L4 MotionQualityReport verifier. Never substitutes LLM review for geometric collision checks; hardware certification is always UNSUPPORTED.',
+      dict(motion_id=prop(maxLength=96),job_id=prop(maxLength=96),collection_id=prop(maxLength=64),item_id=prop(maxLength=96),robot=prop(maxLength=64),max_level=prop(enum=['L0','L1','L2','L3','L4']),intended_use=prop(enum=['','research','commercial','training']))),
+ tool('artifact_revisions','Inspect immutable artifact revision lineage, derivation_edges, live rights_meet, and revision verdicts.',
+      dict(artifact_id=prop(maxLength=200),collection_id=prop(maxLength=64),item_id=prop(maxLength=96),robot=prop(maxLength=64))),
+ tool('motion_repair','Run zero-LLM deterministic staged repair with independent serialize-reload verdict v2.1 + fidelity contract gate; optionally CAS-commit a new revision without overwriting source.',
+      dict(collection_id=prop(maxLength=64),item_id=prop(maxLength=96),robot=prop(maxLength=64),dry_run=prop('boolean'),expected_head_id=prop('integer',minimum=1),expected_generation=prop('integer',minimum=1),max_level=prop(enum=['L2','L3']),intended_use=prop(enum=['','research','commercial','training'])),
+      ['collection_id','item_id','robot'],False),
+ tool('compile_motion_intent','Compile text or canonical MotionIntent into a backend-specific CompiledPlan with honest condition_coverage (read-only, zero generation, zero LLM when allow_hosted_llm=false).',
+      dict(text=prop(maxLength=4000),intent=prop('object'),backend=prop(enum=['auto','kora2','kimodo','kora3']),duration_s=prop('number',minimum=1,maximum=120),seed=prop('integer',minimum=0),target_robots=prop('array'),intended_use=prop(enum=['research','commercial']),allow_hosted_llm=prop('boolean'))),
+ tool('generate_motion_v2','Compile and prepare/execute a MotionIntent through the backend adapter with explicit condition_coverage and rights_meet enforcement.',
+      dict(text=prop(maxLength=4000),intent=prop('object'),backend=prop(enum=['auto','kora2','kimodo','kora3']),duration_s=prop('number',minimum=1,maximum=120),seed=prop('integer',minimum=0),target_robots=prop('array'),intended_use=prop(enum=['research','commercial']),allow_hosted_llm=prop('boolean'),dry_run=prop('boolean'),idempotency_key=prop(maxLength=96)),
+      [],False),
+ tool('execute_motion_program','Execute a hybrid choreography MotionProgram v1 (retrieve + Viterbi DP + rights-filtered fallback ladder + EIDO + verdict-v2.1 + repair-v2.1; allow_hosted_llm=false by default).',
+      dict(text=prop(maxLength=4000),intent=prop('object'),program=prop('object'),budget=prop('object'),intended_use=prop(enum=['research','commercial']),allow_hosted_llm=prop('boolean'),dry_run=prop('boolean'),commit_lineage=prop('boolean'),idempotency_key=prop(maxLength=96)),
+      [],False),
+ tool('resolve_motion_program','Read-only check whether a motion or public item is patchable (zero DB writes).',
+      dict(source_kind=prop(enum=['motion','public_item']),motion_id=prop(maxLength=96),collection_id=prop(maxLength=64),item_id=prop(maxLength=96),robot=prop(maxLength=64),intended_use=prop(enum=['research','commercial'])),
+      ['source_kind'],True),
+ tool('onboard_motion_program','Idempotently onboard a motion or public item into program_executions (never accepts arbitrary paths or client owner).',
+      dict(source_kind=prop(enum=['motion','public_item']),motion_id=prop(maxLength=96),collection_id=prop(maxLength=64),item_id=prop(maxLength=96),robot=prop(maxLength=64),intended_use=prop(enum=['research','commercial'])),
+      ['source_kind'],False),
+ tool('propose_motion_program','Parse a user instruction + frame selection into one typed op (replace_source, replace_action, set_tempo, set_spatial_pin; read/plan only; deterministic first; optional single bounded LLM call if allow_hosted_llm=true).',
+      dict(program_id=prop(maxLength=96),instruction=prop(minLength=1,maxLength=1000),selection=prop('array',minItems=2,maxItems=2,items=prop('integer',minimum=0)),preserve_mode=prop(enum=['local','world']),intended_use=prop(enum=['research','commercial']),allow_hosted_llm=prop('boolean'),collection_id=prop(maxLength=64),item_id=prop(maxLength=96)),
+      ['instruction'],True),
+ tool('patch_motion_program','Incrementally recompile selected range using one supported op (replace_source, replace_action, set_tempo, set_spatial_pin) with exact world/local byte locks and produce immutable preview_id (never mutates HEAD).',
+      dict(program_id=prop(maxLength=96),base_revision_id=prop('integer',minimum=0),expected_generation=prop('integer',minimum=0),selection=prop('array',minItems=2,maxItems=2,items=prop('integer',minimum=0)),preserve_mode=prop(enum=['local','world']),ops=prop('array',minItems=1,maxItems=1),target_robots=prop('array',minItems=1,maxItems=8),idempotency_key=prop(maxLength=96)),
+      ['program_id','ops'],False),
+ tool('get_motion_program_status','Read async patch job status OR HEAD revision + MotionDigestV1 + violation intervals + revision ledger. Provide exactly one of program_id or job_id.',
+      dict(program_id=prop(maxLength=96),job_id=prop(maxLength=96)),
+      [],True),
+ tool('commit_motion_patch','Atomically commit a verified preview_id onto HEAD with CAS (requires explicit user_confirmed=true bound to preview_manifest_hash & expected_generation).',
+      dict(program_id=prop(maxLength=96),preview_id=prop(maxLength=96),preview_manifest_hash=prop(minLength=8,maxLength=128),base_revision_id=prop('integer',minimum=0),expected_generation=prop('integer',minimum=1),user_confirmed=prop('boolean'),idempotency_key=prop(maxLength=96)),
+      ['program_id','preview_id','preview_manifest_hash','expected_generation','user_confirmed'],False),
+ tool('revert_motion_revision','Append-only revert creating a new revision (generation+1) pointing to an approved prior revision (requires explicit user_confirmed=true bound to target_revision_id & expected_generation).',
+      dict(program_id=prop(maxLength=96),target_revision_id=prop('integer',minimum=1),expected_generation=prop('integer',minimum=1),user_confirmed=prop('boolean')),
+      ['program_id','target_revision_id','expected_generation','user_confirmed'],False),
+ tool('public_collections','List public open-source dataset collections (with rights_policy and optional intended_use G1 filter) or inspect one collection by id with kinematic/verdict filters.',
+      dict(id=prop(maxLength=64),q=prop(maxLength=200),category=prop(maxLength=100),robot=prop(maxLength=64),intended_use=prop(enum=['','research','commercial','training']),robot_pass_only=prop('boolean'),start_support=prop(enum=['','double','left','right','airborne']),end_support=prop(enum=['','double','left','right','airborne']),min_loopability=prop('number',minimum=0,maximum=1),max_skate_mps=prop('number',minimum=0,maximum=20),disable_index_rank=prop('boolean'),offset=prop('integer',minimum=0),limit=prop('integer',minimum=1,maximum=100))),
+ tool('public_search','Bilingual semantic search across public collections with G1 rights_policy filtering, optional kinematic/verdict filters, and index-backed ranking.',
+      dict(q=prop(maxLength=200),collection=prop(maxLength=200),category=prop(maxLength=100),robot=prop(maxLength=64),intended_use=prop(enum=['','research','commercial','training']),pure=prop('boolean'),robot_pass_only=prop('boolean'),start_support=prop(enum=['','double','left','right','airborne']),end_support=prop(enum=['','double','left','right','airborne']),min_loopability=prop('number',minimum=0,maximum=1),max_skate_mps=prop('number',minimum=0,maximum=20),disable_index_rank=prop('boolean'),duration_min=prop('number',minimum=0),duration_max=prop('number',minimum=0),offset=prop('integer',minimum=0),limit=prop('integer',minimum=1,maximum=100)),['q'])
 ])
 for _tool in TOOLS:
     if _tool['name']=='feedback_motion_task':
@@ -120,6 +162,32 @@ def invoke(name, a, client=None):
         return client.request('harness_import',dict(task_id=a['task_id'],request_id=a['request_id'],npz_base64=base64.b64encode(raw).decode()))
     if name=='motionfarm_info':return client.request('info')
     if name=='search_motions':return client.request('search?'+urllib.parse.urlencode(dict(**{k:a[k] for k in ('author','robot','duration_min','duration_max','quality','collection') if k in a},tag_group=a.get('tag_group',''),tag=a.get('tag',''),tagged_by=a.get('tagged_by',''),q=a.get('query',''),topic=a.get('topic',''),status=a.get('status',''),after=a.get('after',0),limit=a.get('limit',20))))
+    if name in ('motion_digest','motion_verdict'):
+        params={k:v for k,v in a.items() if v not in ('',None)}
+        return client.request(name+'?'+urllib.parse.urlencode(params),timeout=60 if name=='motion_verdict' else 20)
+    if name=='artifact_revisions':
+        params={k:v for k,v in a.items() if v not in ('',None)}
+        return client.request('artifact_revisions?'+urllib.parse.urlencode(params),timeout=20)
+    if name=='motion_repair':
+        return client.request('motion_repair',dict(a),timeout=120)
+    if name=='resolve_motion_program':
+        params={k:v for k,v in a.items() if v not in ('',None)}
+        return client.request('resolve_motion_program?'+urllib.parse.urlencode(params),timeout=30)
+    if name in ('compile_motion_intent','generate_motion_v2','execute_motion_program','onboard_motion_program','propose_motion_program','patch_motion_program'):
+        return client.request(name,dict(a),timeout=180 if name in ('execute_motion_program','onboard_motion_program','patch_motion_program') else 60)
+    if name=='get_motion_program_status':
+        if bool(a.get('program_id'))==bool(a.get('job_id')):raise ValueError('Provide exactly one of program_id or job_id')
+        return client.request('get_motion_program_status?'+urllib.parse.urlencode(dict(a)))
+    if name in ('commit_motion_patch','revert_motion_revision'):
+        if a.get('user_confirmed') is not True:raise ValueError('Explicit user_confirmed=true is required')
+        return client.request(name,dict(a),timeout=60)
+    if name in ('public_collections','public_search'):
+        params={}
+        for k,v in a.items():
+            if v in ('',None):continue
+            if type(v) is bool:params[k]='1' if v else '0'
+            else:params[k]=v
+        return client.request(name+('?'+urllib.parse.urlencode(params) if params else ''))
     if name=='list_tags':return client.request('tags?'+urllib.parse.urlencode(a))
     if name=='quality_report':
         result=client.request(('report' if a['kind']=='source' else 'retarget_report')+'?id='+quote(a['id'],safe=''))
